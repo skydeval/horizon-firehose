@@ -29,7 +29,7 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (stable + rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -60,7 +60,7 @@ jobs:
     name: verify proto-blue SHA
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (stable, no components)
         uses: dtolnay/rust-toolchain@stable
@@ -85,7 +85,7 @@ jobs:
     name: build + test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -102,55 +102,40 @@ jobs:
         run: cargo test --locked --all-targets
 
   # ─── Dependency vulnerability scan ─────────────────────────────────
-  # Uses the official RustSec action. Separate job so advisory-DB
-  # flakes don't block other lanes, and `continue-on-error: true`
-  # means a newly-published advisory doesn't gate merges — we'd
-  # rather see a yellow "continue" result on main than a red block
-  # while we triage. (Phase 10.5 finding 2.1 caught that the comment
-  # promised this but the flag wasn't set.)
+  # Separate job so advisory-DB flakes don't block other lanes, and
+  # `continue-on-error: true` means a newly published advisory doesn't
+  # gate merges: the job shows red, the run does not. Check this job's
+  # result on every run.
   #
-  # Fork PRs don't have the `GITHUB_TOKEN` scopes the action needs
-  # (see `permissions:` below), so we skip the job entirely on PRs
-  # coming from forks rather than failing them for a protocol reason
-  # — Phase 10.5 finding 2.2.
+  # Runs cargo-audit directly (no token scopes needed, so fork PRs run
+  # it too). Findings are in the job log; the job fails on any
+  # vulnerability not ignored below.
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false
     continue-on-error: true
-    # GitHub has tightened the default GITHUB_TOKEN scope so that a
-    # push-triggered workflow gets `contents: read` and little else.
-    # `rustsec/audit-check` posts its findings as a Check Run (needs
-    # `checks: write`) and, when an advisory has no prior tracking
-    # issue, can open one (`issues: write`). Without these the action
-    # hard-fails even when there are no actual vulnerabilities —
-    # which is exactly what happened on Phase 8.7's CI run.
     permissions:
       contents: read
-      checks: write
-      issues: write
     steps:
-      - uses: actions/checkout@v4
-      # Pinned to the exact version the upstream README recommends,
-      # because rustsec/audit-check does not publish a floating `v2`
-      # tag. Bump deliberately when a new v2.x ships (check
-      # <https://github.com/rustsec/audit-check/tags>).
-      - uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: horizon-firehose
-          # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability
-          # in constant-time ops on secret integers). Reached only via
-          # proto-blue-crypto → k256/p256 0.13; horizon-firehose holds
-          # no secret keys and never signs. Since 0.3.0 it verifies
-          # signatures, which handles public keys and signatures only,
-          # no secret integers. Fixed only in
-          # crypto-bigint 0.7, which needs proto-blue to move to newer
-          # RustCrypto crates. Remove this when it does.
-          ignore: RUSTSEC-2026-0387
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+
+      - name: Audit Cargo.lock
+        working-directory: horizon-firehose
+        # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability
+        # in constant-time ops on secret integers). Reached only via
+        # proto-blue-crypto → k256/p256 0.13; horizon-firehose holds
+        # no secret keys and never signs. Since 0.3.0 it verifies
+        # signatures, which handles public keys and signatures only,
+        # no secret integers. Fixed only in crypto-bigint 0.7, which
+        # needs proto-blue to move to newer RustCrypto crates. Remove
+        # this when it does.
+        run: cargo audit --ignore RUSTSEC-2026-0387
 
   # ─── Docker image build + smoke test ───────────────────────────────
-  # Phase 9: build the multi-stage production image and confirm the
+  # Build the multi-stage production image and confirm the
   # binary inside actually runs (proves toolchain unification —
   # glibc ABI from the `rust:1.95-bookworm` builder has to match the
   # glibc the `distroless/cc-debian12` runtime carries, and rustls
@@ -161,12 +146,12 @@ jobs:
   # Fork PRs can't write to the GHA cache (the `actions: write`
   # permission isn't granted on `secrets.GITHUB_TOKEN` from a fork),
   # and GitHub's Docker registry access from fork PRs is restricted.
-  # Skip the job rather than fail it — Phase 10.5 finding 2.2.
+  # Skip the job rather than fail it.
   docker-build:
     name: docker build + smoke
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false
-    # `docker/build-push-action@v5` with `cache-to: type=gha` writes
+    # `docker/build-push-action@v7` with `cache-to: type=gha` writes
     # to the GitHub Actions cache service, which requires
     # `actions: write` on the job's token. Default push-triggered
     # workflows no longer grant that implicitly. Without it the
@@ -176,13 +161,13 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build image (load to local daemon, no registry push)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: horizon-firehose
           load: true
@@ -202,7 +187,7 @@ jobs:
           SIZE_MIB=$(awk "BEGIN{printf \"%.2f\", ${SIZE}/1024/1024}")
           echo "image size: ${SIZE} bytes (${SIZE_MIB} MiB), limit: ${LIMIT} bytes (50 MiB)"
           if [ "$SIZE" -gt "$LIMIT" ]; then
-            echo "::error::horizon-firehose image is ${SIZE_MIB} MiB — exceeds the 50 MiB budget from Phase 9."
+            echo "::error::horizon-firehose image is ${SIZE_MIB} MiB — exceeds the 50 MiB budget."
             echo "Usual causes: a new heavy dep pulled in, LTO disabled, strip removed from profile.release, or the runtime base image updated. Audit the recent changes before bumping the limit."
             exit 1
           fi
