@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-28
+
+### Security
+
+- Dependency updates for RustSec advisories: openssl 0.10.82
+  (RUSTSEC-2026-0474, -0476, -0477), url 2.5.9 (RUSTSEC-2026-0592),
+  rustix 1.1.6 (RUSTSEC-2026-0486). horizon-firehose does not call the
+  affected functions.
+
 ## [0.3.0] - 2026-11-27
 
 horizon-firehose can now follow a chosen set of accounts, backfill
