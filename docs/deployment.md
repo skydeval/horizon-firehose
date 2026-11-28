@@ -1,20 +1,39 @@
 # Deploying horizon-firehose
 
-horizon-firehose is a single process. It needs network access to an
-ATProto relay and to a Redis instance, and nothing else: no database,
-no HTTP port, no disk beyond its config file.
+horizon-firehose is a single process. In its default configuration it
+needs network access to an ATProto relay and to a Redis instance, and
+nothing else: no database, no HTTP port, no disk beyond its config
+file.
+
+The optional features of 0.3.0 change that list, and each is off until
+configured:
+
+| Feature | Setting | Adds |
+| --- | --- | --- |
+| Follow chosen accounts only | `repos.mode = "tracked"` | A state directory on disk, a local HTTP port (admin API), outbound HTTPS to the PLC directory and to each account's PDS |
+| Serve the stream without Redis | `output.kind = "websocket"` | A state directory on disk, a local HTTP port (`/stream`); Redis is no longer needed |
+| Verify signatures | `verify.mode = "warn"` or `"drop"` | Outbound HTTPS to the PLC directory (and to `did:web` hosts) |
+
+They are described in [Tracked repos](#tracked-repos),
+[WebSocket output](#websocket-output) and
+[Signature verification](#signature-verification) below.
 
 ## Requirements
 
-- **Redis** reachable from the consumer. Redis 7 is what the example
-  uses. Persistence (AOF or RDB) is recommended so cursors survive a
-  Redis restart.
+- **Redis** reachable from the consumer, unless the WebSocket output is
+  used. Redis 7 is what the example uses. Persistence (AOF or RDB) is
+  recommended so cursors survive a Redis restart.
 - **A relay** firehose endpoint, for example
   `wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos`.
-- **Docker** (recommended), or a Rust toolchain at 1.88 or newer to
+- **Docker** (recommended), or a Rust toolchain at 1.90 or newer to
   build from source.
 - **Memory:** typical use is well under 512 MB. The example limits are
-  512 MB reserved and 2 GB maximum.
+  512 MB reserved and 2 GB maximum. Backfill needs more while it runs:
+  see [Tracked repos](#tracked-repos).
+- **Disk**, only with a state directory: small for tracked repos alone;
+  with the WebSocket output, up to about 1 to 2 KB per retained entry
+  (5 to 10 GB at the default `max_unacked_entries` if the client stops
+  acknowledging).
 - **Build memory:** the release build uses LTO; give the Docker builder
   about 4 GB.
 
@@ -46,8 +65,12 @@ format = "json"            # "pretty" for local development
 
 Things to know:
 
-- `[relay]` and `[redis]` are required. The process will not start
-  without them.
+- `[relay]` is required, and so is `[redis]` unless
+  `output.kind = "websocket"`. The process will not start without them.
+- A config file written for 0.2.0 loads unchanged and behaves as it did.
+  The new sections (`[repos]`, `[state]`, `[output]`, `[server]`,
+  `[verify]`) are optional; `config.example.toml` lists every key with
+  its default.
 - Relay URLs, including fallbacks, must end in
   `/xrpc/com.atproto.sync.subscribeRepos`. The path is not added for
   you.
@@ -93,7 +116,144 @@ The config file path is set separately with `HF_CONFIG_PATH` (default
 `./config.toml`; `/app/config.toml` in the container).
 
 Use environment variables for anything secret, such as a Redis URL
-with a password, rather than writing it into the TOML.
+with a password or the server token
+(`HORIZON_FIREHOSE_SERVER__TOKEN`), rather than writing it into the
+TOML.
+
+### Tracked repos
+
+By default every repo on the network is published. To follow a chosen
+set of accounts instead:
+
+```toml
+[repos]
+mode = "tracked"
+dids = ["did:plc:..."]     # optional: added at startup if not tracked yet
+
+[state]
+dir = "/var/lib/horizon-firehose"
+
+[server]
+bind = "127.0.0.1:2480"
+```
+
+Events for every other account are dropped right after decoding. The
+tracked list lives in the state directory and is changed at runtime
+through the [admin API](#admin-api); `repos.dids` only seeds it.
+Removing a DID from `repos.dids` does not untrack it.
+
+**Backfill.** With `repos.backfill = true` (the default), adding a repo
+first fetches its existing records from its PDS and publishes them as
+`backfill` entries, then continues with its live events, with nothing
+lost in between. Your consumer must understand `backfill` entries and
+entries without a `seq`; read
+[design/event-format.md](design/event-format.md#backfill) before
+turning this on. With `repos.backfill = false` an added repo's live
+events simply start flowing.
+
+Sizing for backfill:
+
+- **Memory.** Each running backfill holds one repo in memory, about
+  three times its size while it is checked. The ceiling is
+  `backfill_concurrency × max_car_bytes × 3`: about 3 GB at the
+  defaults, reached only when four repos near the 256 MiB limit are
+  fetched at once. On a small host lower `backfill_concurrency` or
+  `max_car_bytes`.
+- **Redis.** `max_stream_len` counts entries, and a `backfill` entry is
+  up to `backfill_entry_bytes` (512 KiB by default), hundreds of times
+  a live event. Size Redis memory for backfill bursts, or lower
+  `backfill_entry_bytes`.
+- **Outbound access.** Workers need HTTPS to the PLC directory and to
+  whatever PDS each account uses. See
+  [Fetching through a proxy](#fetching-through-a-proxy) if your network
+  restricts egress.
+
+### WebSocket output
+
+To serve the stream directly instead of writing it to Redis:
+
+```toml
+[output]
+kind = "websocket"
+
+[state]
+dir = "/var/lib/horizon-firehose"
+
+[server]
+bind = "127.0.0.1:2480"
+```
+
+Remove `[redis]`, or leave it; it is ignored with a WARN. A client
+connects to `ws://<bind>/stream`, receives entries, and acknowledges
+them. The protocol is in
+[design/event-format.md](design/event-format.md#websocket-stream).
+
+- **One consumer per instance.** There is one acknowledged position. A
+  second consumer connecting to the same instance takes the stream over
+  and the first is disconnected. Run one instance per consumer, or use
+  the Redis output when several consumers share one stream.
+  (`output.allow_multiple_clients` allows extra read-only connections
+  that do not acknowledge.)
+- Entries stay on disk until acknowledged, within the retention limits,
+  so a consumer that is down does not lose events and does not slow the
+  relay connection down. If it stays down past `max_unacked_entries`,
+  the oldest entries are dropped and it is told with a `gap`.
+- Delivery is at-least-once. The consumer must tolerate an entry
+  arriving twice.
+
+### Signature verification
+
+```toml
+[verify]
+mode = "drop"        # or "warn"
+```
+
+Each commit's signature is checked against the account's signing key,
+and its operations against the repo tree the commit signs.
+
+- **`warn` publishes everything**, including events that fail. It only
+  logs (`verification_failed`) and counts them. Use it to see what
+  `drop` would remove.
+- **`drop`** leaves failing events out of the stream and adds
+  `"verified"` to `_cap`.
+- Neither mode checks that a commit lists *all* of its changes; see
+  [design/hardening.md](design/hardening.md#signature-verification)
+  for exactly what is and is not covered.
+- With `repos.mode = "all"` this looks up the DID of every active
+  account on the network. It works, but it is a steady load on the PLC
+  directory and a dependency on it: while the directory is down, the
+  stream slows to a crawl. It fits tracked mode much better.
+
+### The state directory
+
+`[state] dir` is required for tracked mode and for the WebSocket
+output. It holds one file, `horizon-firehose.redb`.
+
+- It must be writable by the process and must persist across restarts.
+  In a container, mount a volume there; the image runs as UID 65532, so
+  the volume must be writable by that user.
+- One process per directory. A second one refuses to start.
+- It holds the tracked list and each repo's state, the live events held
+  back during backfills, and with the WebSocket output the outbox, the
+  relay cursors and the acknowledged position.
+- Deleting it is a full reset: nothing is tracked (apart from
+  `repos.dids`, which are added and backfilled again), the outbox is
+  empty, and with the WebSocket output every relay resumes from its
+  live tip.
+
+### The HTTP server
+
+Started only in tracked mode or with the WebSocket output. It binds
+`server.bind`, loopback by default.
+
+- To reach it from another host or container, bind a non-loopback
+  address **and** set `server.token`; startup refuses a non-loopback
+  bind without a token (unless `allow_insecure_bind` is set). Clients
+  send `Authorization: Bearer <token>`.
+- It speaks plain HTTP. Keep it on a private network or behind a
+  TLS-terminating proxy.
+- `GET /health` needs no token and answers
+  `{"status": "ok", "version": "..."}`.
 
 ## 2. Run it
 
@@ -108,6 +268,21 @@ docker run -d --name horizon-firehose \
     -v "$(pwd)/config.toml:/app/config.toml:ro" \
     horizon-firehose:local
 ```
+
+With a state directory, add a volume for it and, if other containers
+or the host need the HTTP server, publish its port (and bind it to
+`0.0.0.0` inside the container, with a token):
+
+```sh
+    -v horizon-firehose-state:/var/lib/horizon-firehose \
+    -p 127.0.0.1:2480:2480 \
+    -e HORIZON_FIREHOSE_SERVER__BIND=0.0.0.0:2480 \
+    -e HORIZON_FIREHOSE_SERVER__TOKEN="$TOKEN" \
+```
+
+A new named volume is owned by root. Make it writable for UID 65532
+once, for example with
+`docker run --rm -v horizon-firehose-state:/state busybox chown 65532:65532 /state`.
 
 The first build takes several minutes. Later builds reuse the cached
 dependency layer unless `Cargo.toml` or `Cargo.lock` changes.
@@ -134,7 +309,9 @@ out of `horizon-firehose/examples/` and adapt it. The parts that matter for any 
 ```
 
 The consumer depends only on Redis. It does not need to wait for any
-downstream service.
+downstream service. With the WebSocket output it does not depend on
+Redis either; drop the `redis` service and add a volume for the state
+directory.
 
 ### From source
 
@@ -149,19 +326,135 @@ HF_CONFIG_PATH=./config.toml ./horizon-firehose/target/release/horizon-firehose
 
 With `format = "json"`, look for these in order:
 
-1. `startup_metrics`: the resolved relays, Redis host, and whether a
-   custom CA loaded.
-2. `connecting to relay` / `dialling relay`, then `relay_connected`.
-3. `pipeline_started`.
-4. `periodic_metrics` every 10 seconds, with `events_per_sec_in_window`
-   above zero.
+1. `startup_metrics`: the resolved relays, Redis host, whether a
+   custom CA loaded, and which optional features are on
+   (`output_kind`, `repos_mode`, `verify_mode`, `server_bind`,
+   `tracked_repos`).
+2. With a state directory: `state_store_opened`, then `server_started`.
+3. `connecting to relay` / `dialling relay`, then `relay_connected`.
+4. `pipeline_started`.
+5. `periodic_metrics` every 10 seconds, with `events_per_sec_in_window`
+   above zero. (In tracked mode it counts only tracked accounts'
+   events, so it can legitimately be zero for a while.)
 
-Then confirm entries are arriving:
+Then confirm entries are arriving. With Redis:
 
 ```sh
 redis-cli XLEN firehose:events
 redis-cli XREVRANGE firehose:events + - COUNT 1
 ```
+
+With the WebSocket output, or in tracked mode:
+
+```sh
+curl -s http://127.0.0.1:2480/health
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:2480/stats
+```
+
+## Admin API
+
+Available in tracked mode, on `server.bind`. Bodies and answers are
+JSON; an error is `{"error": "..."}`. Send the bearer token if one is
+set.
+
+```sh
+API=http://127.0.0.1:2480
+AUTH="Authorization: Bearer $TOKEN"
+
+# Track repos. Already-tracked DIDs are left alone.
+curl -s -X POST "$API/repos/add" -H "$AUTH" -H 'content-type: application/json' \
+    -d '{"dids": ["did:plc:aaaa...", "did:plc:bbbb..."]}'
+# → {"added": 2, "existing": 0}
+
+# Stop tracking. Nothing is written to the stream for a removal.
+curl -s -X POST "$API/repos/remove" -H "$AUTH" -H 'content-type: application/json' \
+    -d '{"dids": ["did:plc:aaaa..."]}'
+# → {"removed": 1}
+
+# Backfill a tracked repo again from scratch.
+curl -s -X POST "$API/repos/resync" -H "$AUTH" -H 'content-type: application/json' \
+    -d '{"dids": ["did:plc:bbbb..."]}'
+# → {"reset": 1, "untracked": 0}
+
+# One repo, a page of repos, totals.
+curl -s -H "$AUTH" "$API/repos/did:plc:bbbb..."
+curl -s -H "$AUTH" "$API/repos?state=error&limit=100"
+curl -s -H "$AUTH" "$API/stats"
+```
+
+| Route | Notes |
+| --- | --- |
+| `POST /repos/add` | Any invalid DID fails the whole request with 400 and nothing is added. Adding a tracked DID again does not backfill it again; use `resync` |
+| `POST /repos/remove` | Also discards the repo's held-back events and cancels its backfill |
+| `POST /repos/resync` | 409 when `repos.backfill = false` |
+| `GET /repos` | `{"repos": [{"did", "state", "gen", "rev", "error"}], "cursor"}` in DID order. `limit` defaults to 100, at most 1000. Pass the returned `cursor` back for the next page; it is null on the last. `state` filters |
+| `GET /repos/{did}` | The repo's full row: also `added_at`, `last_rev`, `attempts`, `crash_attempts`, `next_attempt_at` (times in Unix milliseconds). 404 if not tracked |
+| `GET /stats` | `{"repos": {"tracked", "by_state", "buffered_events"}, "outbox": {"depth", "oldest_id", "last_id", "durable_id"}}`; a part is null when its feature is off |
+
+Answers to a write other than 200:
+
+- **202 `{"queued": true}`**: the change is queued and will apply, but
+  had not within 5 seconds, because the pipeline is blocked (usually
+  the output is down). Do not send it again.
+- **503**: shutting down, or the queue itself was full. The change was
+  not accepted; send it again later.
+- **409**: the route does not apply to this configuration.
+- **500**: the state store refused the write. Nothing changed.
+
+A write that answered 200 is on disk.
+
+### Repo states
+
+`GET /repos/{did}` shows where a repo is:
+
+| `state` | Meaning |
+| --- | --- |
+| `pending` | Waiting for a backfill worker |
+| `backfilling` | Being fetched and published |
+| `active` | Live |
+| `error` | The backfill failed; `error` says why and `next_attempt_at` when it is tried again (1 minute, doubling to 1 hour) |
+| `desynced` | The account is unavailable. Tried again when an event arrives for it, or after `desynced_retry_hours` |
+
+Reasons in `error` state:
+
+| `error` | Cause |
+| --- | --- |
+| `http_<status>` | The PDS answered `getRepo` with that status |
+| `fetch_failed`, `fetch_timeout` | The PDS could not be reached, or the fetch exceeded `fetch_timeout_seconds` |
+| `car_too_large` | The repo is larger than `max_car_bytes`. It will keep failing until the limit is raised |
+| `invalid_repo` | The fetched data is malformed, belongs to another account, or (in `drop` mode) its signature does not verify |
+| `resolve_failed` | The DID could not be resolved just now (directory error or timeout) |
+| `fetch_target_refused` | The account's PDS, or its `did:web` host, is not public `https`; see [Fetching through a proxy](#fetching-through-a-proxy) |
+| `redirect_refused` | The PDS answered with a redirect, which is never followed |
+| `snapshot_behind_sync` | The PDS served a snapshot older than a change the relay had already announced. Normally one retry settles it |
+| `suspected_crash` | The process died three times while parsing this repo. Retried after 1 hour, doubling to 24 |
+| `state_store_failed` | The state store could not be written before parsing began |
+| `panic`, `verify_thread_unavailable` | An internal failure while checking the repo; see the ERROR log |
+
+Reasons in `desynced` state: `repo_takendown`, `repo_deactivated`,
+`repo_suspended`, `repo_not_found` (the PDS said so), `did_not_found`
+(the DID does not resolve or is tombstoned), `no_pds_endpoint` (the DID
+document names no PDS).
+
+### Fetching through a proxy
+
+Repos are fetched from hosts that accounts choose, so by default those
+fetches must go to public `https` addresses, never follow redirects,
+and ignore `HTTPS_PROXY`-style environment settings.
+
+If your network only allows outbound traffic through a proxy, set
+
+```toml
+[repos]
+allow_private_fetch = true
+```
+
+This makes the fetches use the environment's proxy settings. **It also
+turns off the built-in check that keeps them away from loopback and
+private addresses**; the two cannot be had separately. Configure the
+proxy itself to refuse internal destinations. Redirects remain refused
+in both modes, so a PDS that answers `getRepo` with a redirect cannot
+be backfilled.
 
 ## Shutdown and restarts
 
@@ -173,10 +466,38 @@ it to 35 (`--stop-timeout 35`, `docker stop --time 35`, or
 drain does not lose events; it just means a few are published twice
 after restart.
 
-There is no health-check endpoint. The process exits non-zero on
-anything it cannot recover from, so let your orchestrator restart it
-(`restart: unless-stopped` or equivalent). Relay and Redis outages are
-retried internally and do not cause exits.
+Two cases where a shutdown does less than a full drain, neither of
+which loses events:
+
+- **The output is not taking events.** With verification or tracked
+  mode on, if the publisher is stuck or behind when the signal arrives,
+  the stages in front of it stop without handing over what they hold
+  (`verifier_stopped_undrained`, `repo_gate_stopped_undrained` in the
+  log). Those events were never covered by a saved cursor, so the relay
+  sends them again after the restart. A backfill that was in progress
+  starts over.
+- **A write that hangs.** A write to Redis can neither succeed nor fail
+  (a connection gone silent without closing). Every Redis command is
+  given 10 seconds for its reply and is then retried like a failed
+  one, and shutdown does not wait for a write that has not returned:
+  the publisher gets 20 seconds to drain and then gives the write up,
+  and the final cursor save gets 3 seconds. The process still exits
+  inside its 30 seconds. If the final save could not be written
+  (`final_cursor_save_timed_out` in the log, at ERROR), the next start
+  replays from the last periodic save, at most
+  `cursor.save_interval_seconds` older.
+
+In tracked mode and with the WebSocket output, an exit that did not
+complete (a kill, an overrun) is noticed at the next start
+(`state_store_opened` with `clean_shutdown = false`). It costs nothing
+by itself; it is what lets the process recognise a repo that crashes it
+repeatedly.
+
+Without a state directory there is no health-check endpoint; with one,
+`GET /health` answers while the process is up. Either way the process
+exits non-zero on anything it cannot recover from, so let your
+orchestrator restart it (`restart: unless-stopped` or equivalent).
+Relay and Redis outages are retried internally and do not cause exits.
 
 ## Cursors
 
@@ -195,6 +516,18 @@ On restart the consumer resumes from that seq. Deleting the key makes
 it start from the relay's live tip, accepting a gap. If a stored cursor
 is not a valid number, startup fails with instructions to inspect,
 repair or delete it.
+
+With the WebSocket output the cursors are in the state directory
+instead. To make one relay start from its live tip, stop the process
+and run:
+
+```sh
+horizon-firehose state reset-cursor --relay 'wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos'
+```
+
+It reads the same config file as the consumer (`HF_CONFIG_PATH`) to
+find the state directory, and refuses to run while the consumer has the
+store open.
 
 ## Running beside an existing consumer
 
@@ -228,12 +561,51 @@ list.
 | `oldest_event_age_seconds` | Comfortably above your slowest consumer's lag | Approaching that lag |
 | `replayed_events_dropped_in_window` | 0, or a burst after a reconnect | Sustained for minutes |
 
+With the optional features on, `periodic_metrics` also carries one
+JSON object per feature:
+
+| Field → key | Healthy | Investigate when |
+| --- | --- | --- |
+| `repos` → `repos_by_state` | Mostly `active`; `pending` and `backfilling` drain after adds | `error` grows: read `repos_by_error_reason`. `pending` does not drain: workers are stuck or the output is down |
+| `repos` → `gate_buffered_events` | Rises during backfills, returns to 0 | Keeps growing with nothing `backfilling` |
+| `repos` → `gate_buffer_overflows_in_window` | 0 | Repeated: a repo is busier than `max_buffer_events_per_repo` allows during its backfill |
+| `backfill` → `backfill_missing_records_in_window`, `backfill_bad_records_in_window` | 0 or small | Large: a PDS is serving damaged repos |
+| `verify` → `signature_failures_in_window` | 0 | Anything sustained: read the `verification_failed` lines |
+| `verify` → `resolution_failures_in_window` | 0 | Sustained: the PLC directory is unreachable or slow |
+| `outbox` → `outbox_unacked` | Near 0 | Growing: the client is down or not acknowledging. At `max_unacked_entries` entries are dropped |
+| `outbox` → `outbox_durable_lag` | Small | Growing: the state directory's disk is slow or failing |
+| `outbox` → `ws_takeovers_in_window` | 0 | Repeated: two consumers are fighting over one instance |
+| `did_cache_entries` | At or below `verify.did_cache_max_entries` | Pinned at the limit with a high lookup rate: raise the limit |
+
 ## Troubleshooting
 
 **Exits immediately at startup.** Read the error line. The usual causes
 are a missing `[relay]` or `[redis]` section, an unknown field, a relay
 URL without the XRPC path, a `config_version` newer than the binary, or
-a `tls_extra_ca_file` that cannot be loaded.
+a `tls_extra_ca_file` that cannot be loaded. With the 0.3.0 features:
+`state.dir` missing or not writable, the state directory in use by
+another process, `server.bind` already taken, or a non-loopback bind
+without `server.token`.
+
+**A repo stays `pending` or `backfilling`.** Check `GET /repos/{did}`.
+Backfills run `backfill_concurrency` at a time in the order repos were
+added, so a large batch takes a while. A snapshot is only complete once
+the output has accepted all of it, so backfills also stall while Redis
+is down.
+
+**A repo is in `error`.** The `error` field says why; see
+[Repo states](#repo-states). It is retried automatically. To retry now,
+`POST /repos/resync`.
+
+**The stream client is disconnected with code 4001.** Another
+connection took the stream over. Only one consumer can acknowledge per
+instance.
+
+**The stream client receives a `gap`.** It was behind by more than
+`output.max_unacked_entries`, or it connected with a `cursor` older
+than the oldest retained entry. The entries in between are gone;
+`POST /repos/resync` rebuilds tracked repos if the consumer needs to
+recover.
 
 **Running but publishing nothing.** Check the relay URL includes
 `/xrpc/com.atproto.sync.subscribeRepos`. Check `filter.record_types`
@@ -267,3 +639,13 @@ dependency versions are used.
 Rebuild the image and restart. The cursor is in Redis, so the new
 version resumes where the old one stopped. If a release bumps
 `config_version`, the startup error explains what to change.
+
+### From 0.2.0 to 0.3.0
+
+No config change is needed, and `config_version` stays 1. With an
+unchanged config the stream differs in two additions only: every
+`commit` has `"live": true`, and every operation has `"collection"` and
+`"rkey"` next to `"path"`. A consumer that rejects unknown JSON keys
+must be updated first; one that ignores them is unaffected.
+
+Building from source now needs Rust 1.90 or newer.

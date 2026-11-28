@@ -47,6 +47,11 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The embedded state store (`[state] dir`) could not be opened or
+    /// used at startup: locked by another process, unreadable, corrupt.
+    #[error("state store: {0}")]
+    StateStore(String),
+
     /// A pipeline task panicked or returned an unrecoverable error.
     /// Carries the short task name ("decoder", "publisher", …) so the
     /// operator log line points at the culprit.

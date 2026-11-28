@@ -73,6 +73,19 @@ pub enum BackendError {
     /// seq and live tip.
     #[error("cursor at key {key:?} is not u64-parseable: {value:?}")]
     MalformedCursor { key: String, value: String },
+
+    /// The embedded state store failed (WebSocket output).
+    #[error("state store error: {0}")]
+    Store(String),
+
+    /// A Redis command got no reply within the command timeout (a
+    /// connection that went silent without closing). Retried like any
+    /// other failed command.
+    #[error("redis {op} got no reply within {after:?}")]
+    Timeout {
+        op: &'static str,
+        after: std::time::Duration,
+    },
 }
 
 /// The small surface area the publisher and cursor modules need. Kept
@@ -89,6 +102,14 @@ pub trait StreamBackend: Send + Sync + 'static {
     /// format; `seq: None` omits the `seq` field (used for `resume`
     /// entries, which are not firehose frames). Returns the assigned
     /// stream entry ID on success.
+    ///
+    /// `cursor` is the relay cursor this write covers, `(relay_url,
+    /// seq)`, separate from the stream-level `seq`. It is `Some` for a
+    /// published firehose event and `None` for entries that move no
+    /// cursor (`resume`, `backfill`, flushed entries). A backend that
+    /// stores cursors next to the entries writes it atomically with
+    /// the entry, forward-only; Redis ignores it, because there the
+    /// persister saves cursors.
     fn xadd(
         &self,
         stream_key: &str,
@@ -96,7 +117,22 @@ pub trait StreamBackend: Send + Sync + 'static {
         event_type: &str,
         data: &[u8],
         seq: Option<u64>,
+        cursor: Option<(&str, u64)>,
     ) -> impl std::future::Future<Output = Result<String, BackendError>> + Send;
+
+    /// Overwrite the stored cursor of `relay` (a relay URL, not a
+    /// cursor key) with `seq`, **even if that moves it backwards**. The
+    /// one cursor write that may go backwards: the publisher's replay
+    /// guard calls it when it accepts a relay sequence reset, before
+    /// publishing the event that triggered it. A backend whose `xadd`
+    /// writes cursors forward-only must make this durable, or the
+    /// stale high cursor would come back after a restart. Redis does
+    /// nothing: the persister's `SET` already overwrites.
+    fn rebase_cursor(
+        &self,
+        relay: &str,
+        seq: u64,
+    ) -> impl std::future::Future<Output = Result<(), BackendError>> + Send;
 
     /// SET `key` = decimal string of `seq`.
     fn set_cursor(
@@ -152,13 +188,55 @@ pub trait StreamBackend: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct RedisBackend {
     conn: ConnectionManager,
+    /// How long one command may wait for its reply.
+    command_timeout: std::time::Duration,
 }
+
+/// How long one Redis command may wait for its reply before it counts
+/// as failed. A connection can go silent without closing (a dropped
+/// route, a frozen server); without a bound, a command sent on it
+/// would wait until the operating system gives the connection up,
+/// which can take many minutes. Redis answers the commands used here
+/// in well under a second, so ten seconds only ever cuts off a
+/// connection that is not answering at all.
+pub const REDIS_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RedisBackend {
     pub async fn connect(url: &str) -> Result<Self, BackendError> {
         let client = redis::Client::open(url)?;
         let conn = ConnectionManager::new(client).await?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            command_timeout: REDIS_COMMAND_TIMEOUT,
+        })
+    }
+
+    /// The same backend with another command timeout.
+    #[cfg(test)]
+    fn with_command_timeout(mut self, command_timeout: std::time::Duration) -> Self {
+        self.command_timeout = command_timeout;
+        self
+    }
+
+    /// Await one Redis command for at most the command timeout. A
+    /// command that gets no reply in time becomes
+    /// [`BackendError::Timeout`], which callers treat like any other
+    /// failed command: the publisher retries it, the cursor persister
+    /// tries again on its next tick. The command may still have been
+    /// applied by Redis; a retried `XADD` then writes the entry twice,
+    /// which at-least-once delivery allows.
+    async fn bounded<T>(
+        &self,
+        op: &'static str,
+        command: impl std::future::Future<Output = redis::RedisResult<T>>,
+    ) -> Result<T, BackendError> {
+        match tokio::time::timeout(self.command_timeout, command).await {
+            Ok(reply) => Ok(reply?),
+            Err(_elapsed) => Err(BackendError::Timeout {
+                op,
+                after: self.command_timeout,
+            }),
+        }
     }
 
     /// Connect with indefinite exponential backoff, checking `shutdown`
@@ -255,6 +333,7 @@ impl StreamBackend for RedisBackend {
         event_type: &str,
         data: &[u8],
         seq: Option<u64>,
+        _cursor: Option<(&str, u64)>,
     ) -> Result<String, BackendError> {
         let seq_str = seq.map(|s| s.to_string());
         let mut items: Vec<(&str, &[u8])> = vec![("type", event_type.as_bytes()), ("data", data)];
@@ -262,26 +341,33 @@ impl StreamBackend for RedisBackend {
             items.push(("seq", s.as_bytes()));
         }
         let items = items.as_slice();
-        let id: String = self
-            .conn
-            .clone()
-            .xadd_maxlen(
+        let mut conn = self.conn.clone();
+        self.bounded(
+            "XADD",
+            conn.xadd_maxlen(
                 stream_key,
                 redis::streams::StreamMaxlen::Approx(max_len as usize),
                 "*",
                 items,
-            )
-            .await?;
-        Ok(id)
+            ),
+        )
+        .await
     }
 
-    async fn set_cursor(&self, key: &str, seq: u64) -> Result<(), BackendError> {
-        let _: () = self.conn.clone().set(key, seq.to_string()).await?;
+    async fn rebase_cursor(&self, _relay: &str, _seq: u64) -> Result<(), BackendError> {
+        // Nothing to do: cursors reach Redis through the persister's
+        // plain `SET`, which overwrites whatever is there.
         Ok(())
     }
 
+    async fn set_cursor(&self, key: &str, seq: u64) -> Result<(), BackendError> {
+        let mut conn = self.conn.clone();
+        self.bounded("SET", conn.set(key, seq.to_string())).await
+    }
+
     async fn get_cursor(&self, key: &str) -> Result<Option<u64>, BackendError> {
-        let raw: Option<String> = self.conn.clone().get(key).await?;
+        let mut conn = self.conn.clone();
+        let raw: Option<String> = self.bounded("GET", conn.get(key)).await?;
         match raw {
             None => Ok(None),
             Some(s) => s
@@ -295,8 +381,8 @@ impl StreamBackend for RedisBackend {
     }
 
     async fn xlen(&self, stream_key: &str) -> Result<u64, BackendError> {
-        let n: u64 = self.conn.clone().xlen(stream_key).await?;
-        Ok(n)
+        let mut conn = self.conn.clone();
+        self.bounded("XLEN", conn.xlen(stream_key)).await
     }
 
     async fn oldest_event_timestamp(
@@ -306,10 +392,9 @@ impl StreamBackend for RedisBackend {
         // XRANGE <key> - + COUNT 1 → the one oldest entry.
         // Response shape: Vec<StreamId> with one element containing an
         // `id` string "<ms>-<seq>".
+        let mut conn = self.conn.clone();
         let reply: redis::streams::StreamRangeReply = self
-            .conn
-            .clone()
-            .xrange_count(stream_key, "-", "+", 1)
+            .bounded("XRANGE", conn.xrange_count(stream_key, "-", "+", 1))
             .await?;
         Ok(reply
             .ids
@@ -367,6 +452,11 @@ pub enum FailMode {
     /// Fail the next `n` operations (of any kind), then flip back to
     /// `AlwaysOk`. Used to simulate transient outages.
     FailNext(usize),
+    /// Every operation that failure injection covers never returns: it
+    /// neither succeeds nor fails, like a command sent on a connection
+    /// that has gone silent. Calls already hanging stay hung after the
+    /// mode is changed back.
+    Hang,
 }
 
 /// One stream entry: id, insertion timestamp, and ordered list of
@@ -390,6 +480,13 @@ struct InMemoryState {
     next_id: u64,
     /// Controllable failure injection.
     fail_mode: FailMode,
+    /// The `cursor` argument of every successful `xadd`, in order.
+    xadd_cursors: Vec<Option<(String, u64)>>,
+    /// Every successful `rebase_cursor` call, in order.
+    rebases: Vec<(String, u64)>,
+    /// The operation name of every call that hung under
+    /// [`FailMode::Hang`], in order.
+    hung_ops: Vec<&'static str>,
 }
 
 /// Faithful-enough Redis stand-in. See the module docs for fidelity
@@ -445,6 +542,39 @@ impl InMemoryBackend {
         self.inner.lock().await.kv.clone()
     }
 
+    /// The `cursor` argument of every successful `xadd`, in order.
+    pub async fn xadd_cursors(&self) -> Vec<Option<(String, u64)>> {
+        self.inner.lock().await.xadd_cursors.clone()
+    }
+
+    /// Every successful `rebase_cursor` call, in order.
+    pub async fn rebases(&self) -> Vec<(String, u64)> {
+        self.inner.lock().await.rebases.clone()
+    }
+
+    /// The operation name of every call that hung under
+    /// [`FailMode::Hang`], in order. Lets a test wait until a call is
+    /// really in flight before it acts.
+    pub async fn hung_ops(&self) -> Vec<&'static str> {
+        self.inner.lock().await.hung_ops.clone()
+    }
+
+    /// Under [`FailMode::Hang`], record the call and never return. The
+    /// lock is released first, so the fake stays usable by other calls.
+    async fn hang_if_asked(&self, op: &'static str) {
+        let hang = {
+            let mut state = self.inner.lock().await;
+            let hang = matches!(state.fail_mode, FailMode::Hang);
+            if hang {
+                state.hung_ops.push(op);
+            }
+            hang
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Consume a failure token if one is pending. Returns `Err` if the
     /// caller should pretend this operation failed.
     fn maybe_inject_failure(state: &mut InMemoryState, op: &str) -> Result<(), BackendError> {
@@ -472,9 +602,16 @@ impl StreamBackend for InMemoryBackend {
         event_type: &str,
         data: &[u8],
         seq: Option<u64>,
+        cursor: Option<(&str, u64)>,
     ) -> Result<String, BackendError> {
+        self.hang_if_asked("xadd").await;
         let mut state = self.inner.lock().await;
         Self::maybe_inject_failure(&mut state, "xadd")?;
+        // Like Redis, the fake stores nothing for `cursor`; it only
+        // records what the publisher passed.
+        state
+            .xadd_cursors
+            .push(cursor.map(|(relay, seq)| (relay.to_string(), seq)));
 
         let id = {
             state.next_id += 1;
@@ -504,7 +641,16 @@ impl StreamBackend for InMemoryBackend {
         Ok(id)
     }
 
+    async fn rebase_cursor(&self, relay: &str, seq: u64) -> Result<(), BackendError> {
+        self.hang_if_asked("rebase_cursor").await;
+        let mut state = self.inner.lock().await;
+        Self::maybe_inject_failure(&mut state, "rebase_cursor")?;
+        state.rebases.push((relay.to_string(), seq));
+        Ok(())
+    }
+
     async fn set_cursor(&self, key: &str, seq: u64) -> Result<(), BackendError> {
+        self.hang_if_asked("set_cursor").await;
         let mut state = self.inner.lock().await;
         Self::maybe_inject_failure(&mut state, "set_cursor")?;
         state
@@ -514,6 +660,7 @@ impl StreamBackend for InMemoryBackend {
     }
 
     async fn get_cursor(&self, key: &str) -> Result<Option<u64>, BackendError> {
+        self.hang_if_asked("get_cursor").await;
         let mut state = self.inner.lock().await;
         Self::maybe_inject_failure(&mut state, "get_cursor")?;
         match state.kv.get(key) {
@@ -559,6 +706,7 @@ impl StreamBackend for InMemoryBackend {
         // `redis_healthy = false` path by injecting failures here.
         // Exempting it would make that test unable to simulate a
         // Redis outage.
+        self.hang_if_asked("oldest_event_timestamp").await;
         let mut state = self.inner.lock().await;
         Self::maybe_inject_failure(&mut state, "oldest_event_timestamp")?;
         Ok(state
@@ -576,7 +724,9 @@ mod tests {
     async fn xadd_trims_to_max_len() {
         let b = InMemoryBackend::new();
         for i in 0..10u64 {
-            b.xadd("k", 3, "commit", b"{}", Some(i)).await.unwrap();
+            b.xadd("k", 3, "commit", b"{}", Some(i), None)
+                .await
+                .unwrap();
         }
         assert_eq!(b.xlen("k").await.unwrap(), 3);
     }
@@ -647,6 +797,129 @@ mod tests {
         );
     }
 
+    /// One complete command (`*<n>\r\n` then `n` bulk strings) from
+    /// the front of `buf`: its parts and how many bytes it took.
+    /// `None` while the command is still incomplete.
+    fn parse_command(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+        fn line(buf: &[u8], from: usize) -> Option<(&[u8], usize)> {
+            let end = buf[from..].windows(2).position(|w| w == b"\r\n")? + from;
+            Some((&buf[from..end], end + 2))
+        }
+        fn number(bytes: &[u8]) -> usize {
+            std::str::from_utf8(bytes).unwrap().parse().unwrap()
+        }
+        let (head, mut at) = line(buf, 0)?;
+        assert_eq!(head.first(), Some(&b'*'), "commands arrive as arrays");
+        let mut parts = Vec::new();
+        for _ in 0..number(&head[1..]) {
+            let (len, body) = line(buf, at)?;
+            assert_eq!(len.first(), Some(&b'$'));
+            let len = number(&len[1..]);
+            if buf.len() < body + len + 2 {
+                return None;
+            }
+            parts.push(buf[body..body + len].to_vec());
+            at = body + len + 2;
+        }
+        Some((parts, at))
+    }
+
+    /// A server that speaks just enough of the Redis protocol for one
+    /// connection: it answers `+OK` to every command, except that it
+    /// reads `XADD` and never answers it, and keeps the connection
+    /// open. That is a connection gone silent in the middle of a
+    /// write.
+    async fn start_redis_silent_on_xadd() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while let Some((parts, used)) = parse_command(&buf) {
+                            buf.drain(..used);
+                            if !parts[0].eq_ignore_ascii_case(b"XADD") {
+                                socket.write_all(b"+OK\r\n").await.unwrap();
+                            }
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (url, task)
+    }
+
+    /// A Redis command that gets no reply fails after the command
+    /// timeout instead of waiting for as long as the connection stays
+    /// open, and the failure is one the callers retry.
+    #[tokio::test]
+    async fn a_redis_command_that_gets_no_reply_fails_after_the_command_timeout() {
+        use std::time::{Duration, Instant};
+
+        let (url, server) = start_redis_silent_on_xadd().await;
+        let bound = Duration::from_millis(300);
+        let b = tokio::time::timeout(Duration::from_secs(10), RedisBackend::connect(&url))
+            .await
+            .expect("connecting to the test server must not hang")
+            .unwrap()
+            .with_command_timeout(bound);
+
+        // A command the server answers passes through the bound.
+        tokio::time::timeout(Duration::from_secs(10), b.set_cursor("k", 7))
+            .await
+            .expect("an answered command must return")
+            .unwrap();
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            b.xadd("firehose:events", 100, "commit", b"{}", Some(1), None),
+        )
+        .await
+        .expect("a command with no reply must end at the command timeout");
+        let elapsed = started.elapsed();
+        let err = result.unwrap_err();
+        match &err {
+            BackendError::Timeout { op, after } => {
+                assert_eq!(*op, "XADD");
+                assert_eq!(*after, bound);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert!(elapsed >= bound, "gave up early, after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        // Retried at startup like any transient failure, not treated
+        // as a configuration error.
+        assert!(!is_fatal_redis_error(&err));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hang_mode_never_returns_and_records_the_call() {
+        use std::time::Duration;
+
+        let b = InMemoryBackend::new();
+        b.set_cursor("c", 1).await.unwrap();
+        b.set_fail_mode(FailMode::Hang).await;
+        let hung = tokio::time::timeout(Duration::from_millis(100), b.set_cursor("c", 2)).await;
+        assert!(hung.is_err(), "a hung call must not return");
+        assert_eq!(b.hung_ops().await, vec!["set_cursor"]);
+        // Observation and control still work while a call hangs.
+        assert_eq!(b.kv_snapshot().await.get("c").unwrap(), b"1");
+        b.set_fail_mode(FailMode::AlwaysOk).await;
+        b.set_cursor("c", 3).await.unwrap();
+        assert_eq!(b.get_cursor("c").await.unwrap(), Some(3));
+    }
+
     #[tokio::test]
     async fn get_cursor_returns_malformed_error_on_non_u64_value() {
         // Phase 8.5 review finding 4.5: propagate parse errors so
@@ -678,9 +951,9 @@ mod tests {
     async fn fail_next_consumes_one_failure_per_op() {
         let b = InMemoryBackend::new();
         b.set_fail_mode(FailMode::FailNext(2)).await;
-        assert!(b.xadd("k", 10, "t", b"d", Some(1)).await.is_err());
-        assert!(b.xadd("k", 10, "t", b"d", Some(2)).await.is_err());
-        assert!(b.xadd("k", 10, "t", b"d", Some(3)).await.is_ok());
+        assert!(b.xadd("k", 10, "t", b"d", Some(1), None).await.is_err());
+        assert!(b.xadd("k", 10, "t", b"d", Some(2), None).await.is_err());
+        assert!(b.xadd("k", 10, "t", b"d", Some(3), None).await.is_ok());
         assert_eq!(b.xlen("k").await.unwrap(), 1);
     }
 }

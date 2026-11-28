@@ -7,15 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-27
+
+horizon-firehose can now follow a chosen set of accounts, backfill
+them, verify signatures, and serve its stream without Redis. All of it
+is opt-in. A 0.2.0 config file loads unchanged (no `config_version`
+bump, and `_cap.v` stays 1), and with it the stream is the same as
+0.2.0 apart from three added JSON fields: `live` on every commit, and
+`collection` and `rkey` on every operation.
+
+### Added
+
+- `"live": true` on every `commit` entry, and `"collection"` and
+  `"rkey"` on every operation, next to `path`. Always present. A delete
+  now names its record without parsing `path`.
+- Tracked repos (`[repos] mode = "tracked"`): only events for tracked
+  DIDs are published; everything else is dropped after decoding, and
+  the cursor still moves. `repos.dids` seeds the list at startup.
+- Admin API on a local HTTP server (`[server] bind`, default
+  `127.0.0.1:2480`): `POST /repos/add`, `/repos/remove`,
+  `/repos/resync`, `GET /repos`, `GET /repos/{did}`, `GET /stats`,
+  `GET /health`. Optional bearer token (`server.token`), required for
+  a non-loopback bind unless `server.allow_insecure_bind` is set.
+- Backfill (`repos.backfill`, default true in tracked mode): when a
+  repo is added, its records are fetched from its PDS and published as
+  `backfill` entries (`gen`, `chunk`, `last`, `"live": false`,
+  `"_relay": null`), then its live events follow. Live events that
+  arrive during the fetch are held back on disk and published after
+  the snapshot, without a `seq`; commits the snapshot already contains
+  are left out. `filter.record_types` applies to backfill too.
+- Per-repo state (`pending`, `backfilling`, `active`, `error`,
+  `desynced`) with retry and backoff. A repo's backfill starts over on
+  `POST /repos/resync`, on a `#sync` frame newer than what was
+  published, and when too many events are held back for it
+  (`repos.max_buffer_events_per_repo`).
+- WebSocket output (`[output] kind = "websocket"`): entries are kept in
+  a durable outbox and served at `GET /stream` with cumulative client
+  acks, flow control (`output.max_in_flight`), `gap` notices,
+  heartbeats, and resume after reconnect or restart. Redis is not
+  needed in this mode; `[redis]` becomes optional. One acknowledging
+  consumer per instance; `output.allow_multiple_clients` adds
+  read-only `?mode=tail` connections.
+- Embedded state store (`[state] dir`), one file, required for tracked
+  mode and for the WebSocket output. It holds tracked repos, held-back
+  events, and in WebSocket mode the outbox, relay cursors and ack
+  position.
+- `horizon-firehose state reset-cursor --relay <url>`: deletes one
+  relay's cursor from the state store while the process is stopped.
+- Signature verification (`[verify] mode = "warn" | "drop"`): each
+  commit's signature is checked against the account's signing key, and
+  each operation against the repo tree the commit signs; `#sync` frames
+  and backfilled repos are checked by signature. `drop` leaves failing
+  events out; `warn` only logs and counts them. Not checked: that a
+  commit lists all of its changes.
+- DID resolution for verification and backfill (`verify.plc_url`), with
+  a cache that serves stale entries while refreshing them
+  (`verify.did_cache_ttl_seconds`), is bounded in size
+  (`verify.did_cache_max_entries`, default 100,000, least recently used
+  dropped first), shares concurrent lookups of one DID, and refetches a
+  document at most once a minute after a failed signature so key
+  rotations are picked up.
+- `_cap` capabilities `"tracked"`, `"backfill"` and `"verified"`
+  (`drop` mode only), after the existing ones.
+- `periodic_metrics` fields `repos`, `backfill`, `verify`, `outbox`
+  (one JSON object each, present only while the feature is on) and
+  `did_cache_entries`. `startup_metrics` fields `output_kind`,
+  `repos_mode`, `verify_mode`, `server_bind`, `tracked_repos`.
+- `config.example.toml` documents every new key with its default.
+
+### Changed
+
+- `[redis]` is required only when `output.kind = "redis"` (the
+  default). `startup_metrics.redis_url_host` and `max_stream_len` are
+  null without it.
+- With verification or tracked mode on, the stages in front of the
+  publisher stop without draining if shutdown begins while the
+  publisher is not taking events. Nothing is lost: what they held was
+  not covered by a saved cursor and is replayed by the relay on the
+  next start. Shutdown without those features is unchanged.
+- Minimum supported Rust version is 1.90 (was 1.88).
+
+### Fixed
+
+- A Redis command that got no answer at all (a connection gone silent
+  without closing) could hold shutdown until the 30 seconds ran out,
+  and the process then exited non-zero without its final cursor save.
+  Present since 0.1.0. Now every Redis command is given 10 seconds for
+  its reply and is then retried like a failed one, shutdown gives up a
+  write that has not returned once the publisher's 20 seconds are up,
+  and the final cursor save is given 3 seconds
+  (`final_cursor_save_timed_out`, at ERROR, if it runs out). Nothing is
+  lost in any of these cases: the cursor never covers a write that was
+  not confirmed, so those events are published again after the restart.
+
 ### Security
 
+- Repos and `did:web` documents are fetched from hosts that accounts
+  choose. By default such a host must be `https` and resolve only to
+  public addresses (checked on the addresses actually connected to),
+  redirects are never followed, and environment proxy settings are not
+  used. `repos.allow_private_fetch = true` lifts the address, scheme
+  and proxy restrictions for test servers and egress proxies; redirects
+  stay refused.
+- A hostile repo cannot overflow the stack or exhaust memory: tree
+  depth is limited to 64 levels before any recursive code runs, repo
+  downloads are capped while they stream (`repos.max_car_bytes`), and
+  each backfill and verification is isolated from panics. A repo that
+  crashes the process three times while being parsed is set aside
+  (`suspected_crash`) instead of causing a restart loop.
 - Dependency updates for RustSec advisories: rustls 0.23.46,
   rustls-webpki 0.103.16, webpki-roots 1.0.11, h2 0.4.20, tokio 1.54.1,
   anyhow 1.0.104.
-- RUSTSEC-2026-0387 (crypto-bigint 0.5.5) is ignored in CI: it is
-  reached only through proto-blue's signing code, which this project
-  never calls and which holds no secrets here. It can be removed once
-  proto-blue moves to newer RustCrypto crates.
+- RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability on
+  secret integers) is ignored in CI: it is reached only through
+  proto-blue's elliptic-curve code, and this project holds no secret
+  keys and never signs. Signature verification, new in this release,
+  handles public keys and signatures only. The ignore can be removed
+  once proto-blue moves to newer RustCrypto crates.
 
 ## [0.2.0] - 2026-11-03
 

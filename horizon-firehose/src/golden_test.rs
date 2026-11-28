@@ -1,15 +1,14 @@
-//! Phase 7: golden-file compatibility test harness.
+//! Golden-file test harness for the event JSON contract.
 //!
 //! Pairs captured firehose frames under `tests/golden/fixtures/`
-//! with expected JSON under `tests/golden/expected/` (pre-computed
-//! by the Python consumer), runs the Rust decoder on each fixture,
-//! and diffs canonicalised output against the expected file.
+//! with reviewed expected JSON under `tests/golden/expected/`, runs
+//! the decoder on each fixture, and diffs canonicalised output
+//! against the expected file.
 //!
-//! **Phase 7 state:** both directories are empty/stubbed. The test
-//! below is the full harness — it scans the directories, finds any
-//! matching pairs, and skips cleanly when there are zero pairs.
-//! Populating the goldens is a follow-up before phase 11 production
-//! cutover; see `tests/golden/REGENERATE.md` for procedure.
+//! The expected directory is currently empty. The harness scans the
+//! directories, finds any matching pairs, and skips cleanly when
+//! there are none. See `tests/golden/REGENERATE.md` for how to
+//! produce expected files.
 //!
 //! The test is designed to **never fail CI just because goldens are
 //! absent**. It fails only when a fixture/expected pair mismatches.
@@ -70,7 +69,7 @@ fn collect_pairs() -> Vec<GoldenPair> {
 
 /// Recursively sort object keys so two semantically equal JSON
 /// documents compare byte-equal after re-serialisation. Matches what
-/// `jq -S` does for the Python goldens (see REGENERATE.md).
+/// `jq -S` does to the expected files (see REGENERATE.md).
 fn canonicalize(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
@@ -89,9 +88,8 @@ fn canonicalize(value: serde_json::Value) -> serde_json::Value {
 fn golden_pairs_roundtrip_through_decoder() {
     let pairs = collect_pairs();
     if pairs.is_empty() {
-        // TODO(phase-11-before-cutover): this SKIP flips to a hard
-        // expectation once the Python-generated goldens are committed.
-        // Goldens are empty until regeneration — skip or warn.
+        // No pairs yet: skip rather than fail. Once expected files
+        // are committed this path is no longer taken.
         // See tests/golden/REGENERATE.md for procedure.
         eprintln!(
             "SKIP golden_pairs_roundtrip_through_decoder: \
@@ -141,16 +139,14 @@ fn golden_pairs_roundtrip_through_decoder() {
                     .expect("event JSON round-trips to serde_json::Value");
                 canonicalize(parsed)
             }
-            // Non-event variants: sentinel shapes. The
-            // `REGENERATE.md` spells out the contract (and notes it's
-            // underspecified until phase 11). For now, fail with a
-            // clear message so the human regenerating knows to design
-            // the sentinel shape for the variant they're committing.
+            // Non-event variants have no expected-file shape yet
+            // (see REGENERATE.md). Fail with a clear message so whoever
+            // commits such a pair knows to define that shape first.
             other => {
                 failures.push(format!(
                     "{}: fixture decoded to non-event variant ({other:?}); \
-                     sentinel shape for non-event goldens is TBD — \
-                     see REGENERATE.md phase-11 note",
+                     no expected-file shape is defined for non-event \
+                     frames yet — see REGENERATE.md",
                     pair.name
                 ));
                 continue;

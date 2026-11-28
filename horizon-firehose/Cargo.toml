@@ -1,15 +1,13 @@
 [package]
 name = "horizon-firehose"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-# MSRV: proto-blue (0.2.5, c8acc1ba) uses stabilised-in-1.88 `let`
-# chains in `proto-blue-lexicon/src/validation.rs`. Building with
-# anything older produces E0658 ("`let` expressions in this position
-# are unstable") on the proto-blue crates. If we ever vendor or fork
-# proto-blue to support an older MSRV, this bound can come back down.
-rust-version = "1.88"
-authors = ["Chrysanthemum Heart <chrys@chrysanthemum.dev>"]
-description = "A Rust-based ATProto firehose consumer with CBOR/CAR decoding, per-relay failover, and Redis stream publishing"
+# MSRV: redb 4.6 declares rust-version 1.90. (Before redb, the floor was
+# 1.88: proto-blue uses `let` chains, stabilised in 1.88, in
+# `proto-blue-lexicon/src/validation.rs`.)
+rust-version = "1.90"
+authors = ["skydeval <skydeval@mail.nearhorizon.app>"]
+description = "A Rust-based ATProto firehose consumer with CBOR/CAR decoding, per-relay failover, and publishing to a Redis stream or a built-in WebSocket server"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/skydeval/horizon-firehose"
 readme = "../README.md"
@@ -70,6 +68,17 @@ proto-blue-lex-cbor = { git = "https://github.com/dollspace-gay/proto-blue", rev
 proto-blue-lex-data = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
 proto-blue-repo = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
 proto-blue-syntax = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+# DID resolution for the backfill workers (PDS endpoint, signing key).
+# Only the HTTP transport: DNS handle resolution is not needed.
+proto-blue-identity = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734", default-features = false, features = ["fetch-reqwest"] }
+# The DID-document accessors (`get_pds_endpoint`, `get_signing_did_key`).
+# Already in the tree as a dependency of the crates above.
+proto-blue-common = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+
+# HTTP client for `com.atproto.sync.getRepo` (backfill). The same 0.12
+# line proto-blue already pulls in, with its default native-tls stack,
+# like the relay connection.
+reqwest = "0.12"
 
 # Rustls client (with ring backend to match proto-blue-ws's transitive
 # pin — feature unification keeps only one provider in the build).
@@ -90,6 +99,25 @@ rustls-native-certs = "0.8"
 # out for the in-rustls-ecosystem replacement. pki-types is
 # already in the tree as a transitive dep of rustls, so this is a
 # direct-dep subtraction with no net addition.
+
+# HTTP server: the WebSocket stream output and the admin API. Only the
+# pieces in use: HTTP/1, JSON bodies, query strings, WebSocket upgrade.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+
+# Embedded state store (pure Rust, one file): the WebSocket output's
+# outbox, relay cursors in WebSocket mode, per-repo state. Pinned to an
+# exact release; the store depends on its durability semantics
+# (a non-durable commit persists with the next durable one).
+redb = "=4.6.0"
+
+# The tracked-repo set the router reads on the hot path: swapped whole
+# by its one writer, read without a lock. Already in the tree as a
+# transitive dep.
+arc-swap = "1"
+
+# Constant-time comparison of the server bearer token. Already in the
+# tree as a transitive dep.
+subtle = "2"
 
 # FutureExt::catch_unwind for the spawn_instrumented helper
 # (Phase 8.5 finding 2.1). Already in the tree as a transitive dep
@@ -114,6 +142,10 @@ futures-util = "0.3"
 
 # Scratch files for TLS-config tests (PEM loader paths).
 tempfile = "3"
+
+# Key pairs for signing test repos (backfill tests). Tests only; the
+# crate itself takes signature checks from proto-blue-repo.
+proto-blue-crypto = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
 
 # In-memory Redis for tests
 # (we'll figure out the right crate during phase 4 — options: `redis-test`, `mini-redis`, or a Docker harness)

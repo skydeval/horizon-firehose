@@ -1,8 +1,24 @@
 # horizon-firehose
 
-[![CI](https://github.com/skydeval/horizon-firehose/actions/workflows/ci.yml/badge.svg)](https://github.com/skydeval/horizon-firehose/actions/workflows/ci.yml) ![Code AI Generated](https://img.shields.io/badge/Code-AI_Generated-blue?style=flat-square&logo=probot&logoColor=white) ![License](https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue?style=flat-square) ![Rust](https://img.shields.io/badge/rust-1.88+-orange?style=flat-square&logo=rust&logoColor=white)
+[![CI](https://github.com/skydeval/horizon-firehose/actions/workflows/ci.yml/badge.svg)](https://github.com/skydeval/horizon-firehose/actions/workflows/ci.yml) ![Code AI Generated](https://img.shields.io/badge/Code-AI_Generated-blue?style=flat-square&logo=probot&logoColor=white) ![License](https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue?style=flat-square) ![Rust](https://img.shields.io/badge/rust-1.90+-orange?style=flat-square&logo=rust&logoColor=white)
 
-A Rust-based ATProto firehose consumer with CBOR/CAR decoding, per-relay failover, and Redis stream publishing.
+A Rust-based ATProto firehose consumer with CBOR/CAR decoding, per-relay failover, and publishing to a Redis stream or a built-in WebSocket server.
+
+## Features
+
+- **Firehose to JSON.** Connects to a relay's `com.atproto.sync.subscribeRepos`, decodes CBOR/CAR frames with proto-blue, and publishes `commit`, `identity`, `account`, `handle` and `tombstone` events as JSON.
+- **Two outputs.** A Redis stream (the default), or a built-in WebSocket server with client acknowledgements and a durable on-disk outbox, so Redis is optional.
+- **Record-type filtering** by NSID.
+- **Tracked repos.** Follow a chosen set of accounts instead of the whole network, and add or remove them at runtime through a local HTTP admin API.
+- **Backfill.** When a repo is added, its existing records are published first and its live events after, with nothing lost in between. Every entry says whether it is live or backfill.
+- **Self-describing deletes.** Every operation carries `collection` and `rkey` next to `path`.
+- **Cursors that survive restarts.** Per-relay cursors mean "last event written", so a crash never leaves a gap. Delivery is at-least-once.
+- **Relay failover** across a primary and ordered fallbacks.
+- **Signature verification** (optional): commit signatures and their operations are checked, and failing events can be left out of the stream.
+- **Hardened against hostile input**: frame and repo size limits, nesting and tree-depth guards, panic isolation, restricted fetch targets.
+- **Structured logs and metrics**, a distroless non-root image under 50 MiB.
+
+Tracked repos, backfill, the WebSocket output and verification are opt-in. A config written for 0.2.0 keeps working and produces the same stream, apart from three added JSON fields (`live`, `collection`, `rkey`). See the [changelog](CHANGELOG.md).
 
 **Status**: Deployed in parallel-run alongside the existing Python firehose consumer.
 
@@ -45,11 +61,13 @@ docker run --rm \
     horizon-firehose:local
 ```
 
-On startup you'll see a single `startup_metrics` JSON line listing the resolved relay, fallbacks, Redis host, and whether `tls_extra_ca_file` loaded (see [hardening](docs/design/hardening.md#tls)). After that the binary idles on the firehose and emits one log line per reconnect / filter drop / XADD batch.
+With tracked repos or the WebSocket output, also mount a writable volume for the state directory (`[state] dir`) and publish the HTTP port if something outside the container needs it; see the [deployment guide](docs/deployment.md#the-state-directory).
+
+On startup you'll see a single `startup_metrics` JSON line listing the resolved relay, fallbacks, Redis host, which optional features are on, and whether `tls_extra_ca_file` loaded (see [hardening](docs/design/hardening.md#tls)). After that the binary idles on the firehose and emits one log line per reconnect / filter drop / XADD batch.
 
 ### Shutdown
 
-`SIGTERM` and `SIGINT` drive the [shutdown cascade](docs/design/architecture.md#shutdown) with a 30 s total budget (WebSocket → decoder → publisher → cursor flush). Docker's default `docker stop` sends SIGTERM and waits 10 s before escalating to SIGKILL — bump the grace period with `--time 35` if you want the full budget:
+`SIGTERM` and `SIGINT` drive the [shutdown cascade](docs/design/architecture.md#shutdown) with a 30 s total budget (relay connection → decoder → publisher → cursor flush). Docker's default `docker stop` sends SIGTERM and waits 10 s before escalating to SIGKILL — bump the grace period with `--time 35` if you want the full budget:
 
 ```sh
 docker stop --time 35 <container>

@@ -40,6 +40,7 @@ use crate::event::{
 };
 use crate::metrics::Metrics;
 use crate::publisher::PublishOp;
+use crate::verify::Proof;
 use crate::ws_reader::{Frame, WsReader, WsReaderControl};
 
 /// Phase 10.5 finding 5.1: policy knobs the decoder consults when
@@ -53,9 +54,19 @@ pub struct DecoderPolicies {
     /// `publisher.publish_sync`: publish `#sync` as a `sync` event
     /// instead of an in-band skip.
     pub publish_sync: bool,
+    /// Tracked mode: forward every `#sync` as a `sync` event whatever
+    /// `publish_sync` says, because the repo gate acts on it. The gate
+    /// turns it back into a skip when `publish_sync` is off, so the
+    /// stream is unchanged.
+    pub forward_sync: bool,
     /// `publisher.publish_resume`: forward loss points (stale cursor,
     /// dial with no saved cursor) to the publisher as resume markers.
     pub publish_resume: bool,
+    /// `verify.mode` is not `off`: every commit, and every forwarded
+    /// `#sync`, leaves the decoder with the frame's blocks attached
+    /// ([`PublishOp::Verify`]) for the verifier stage. Off, nothing is
+    /// attached and the decoder's output is what it always was.
+    pub attach_proofs: bool,
 }
 
 impl DecoderPolicies {
@@ -66,8 +77,18 @@ impl DecoderPolicies {
             on_stale_cursor: cfg.on_stale_cursor,
             on_protocol_error: cfg.on_protocol_error,
             publish_sync: false,
+            forward_sync: false,
             publish_resume: false,
+            attach_proofs: false,
         }
+    }
+
+    /// Apply `verify.mode`: with verification on, commits and forwarded
+    /// syncs carry their frame's blocks to the verifier (see
+    /// [`Self::attach_proofs`]).
+    pub fn with_verification(mut self, verifying: bool) -> Self {
+        self.attach_proofs = verifying;
+        self
     }
 
     /// Apply the `[publisher]` stream options.
@@ -75,6 +96,19 @@ impl DecoderPolicies {
         self.publish_sync = cfg.publish_sync;
         self.publish_resume = cfg.publish_resume;
         self
+    }
+
+    /// Apply `repos.mode`: in tracked mode `#sync` frames are always
+    /// forwarded as events (see [`Self::forward_sync`]).
+    pub fn with_tracked_mode(mut self, tracked: bool) -> Self {
+        self.forward_sync = tracked;
+        self
+    }
+
+    /// Whether a `#sync` frame leaves the decoder as an event rather
+    /// than as an in-band skip.
+    pub(crate) fn sync_is_forwarded(&self) -> bool {
+        self.publish_sync || self.forward_sync
     }
 
     /// Decide what the decoder should do on an `OutdatedCursor`
@@ -282,6 +316,19 @@ pub const MAX_JSON_DEPTH: u32 = 64;
 
 /// Decode one binary firehose frame.
 pub fn decode_frame(bytes: &[u8], relay: &str) -> Result<DecodedFrame, DecodeError> {
+    decode_frame_with_proof(bytes, relay, false).map(|(frame, _)| frame)
+}
+
+/// [`decode_frame`], and with `attach` also the verification material
+/// of a `#commit` or `#sync` frame: the blocks the frame carried (each
+/// already checked against its CID by the CAR reader) and the CID of
+/// its commit block. `None` for every other frame, and always `None`
+/// without `attach`.
+pub fn decode_frame_with_proof(
+    bytes: &[u8],
+    relay: &str,
+    attach: bool,
+) -> Result<(DecodedFrame, Option<Proof>), DecodeError> {
     // Phase 8.5 review finding 3.2: cheap byte-length gate before
     // anything allocates.
     if bytes.len() > MAX_FRAME_BYTES {
@@ -322,18 +369,19 @@ pub fn decode_frame(bytes: &[u8], relay: &str) -> Result<DecodedFrame, DecodeErr
         let body = expect_map(&values[1], "error body")?;
         let name = map_str(body, "error")?.to_string();
         let message = map_opt_str(body, "message")?.map(str::to_string);
-        return Ok(if name == "OutdatedCursor" {
+        let frame = if name == "OutdatedCursor" {
             DecodedFrame::OutdatedCursor { message }
         } else {
             DecodedFrame::Info { name, message }
-        });
+        };
+        return Ok((frame, None));
     }
 
     let t = map_str(header, "t")?;
     let body = expect_map(&values[1], "body")?;
 
-    match t {
-        "#commit" => decode_commit(body, relay),
+    let frame = match t {
+        "#commit" => return decode_commit_with_proof(body, relay, attach),
         "#identity" => decode_identity(body, relay),
         "#account" => decode_account(body, relay),
         "#handle" => decode_handle(body, relay),
@@ -342,7 +390,7 @@ pub fn decode_frame(bytes: &[u8], relay: &str) -> Result<DecodedFrame, DecodeErr
         // repo's current head without operations (used for fast
         // catch-up). The decoder task decides whether it is published
         // or skipped; either way `seq` moves the cursor past it.
-        "#sync" => decode_sync(body, relay),
+        "#sync" => return decode_sync(body, relay, attach),
         "#info" => {
             // `#info` envelope (different from `op=-1` errors). DESIGN.md
             // §3 calls these out specifically for OutdatedCursor handling.
@@ -355,7 +403,8 @@ pub fn decode_frame(bytes: &[u8], relay: &str) -> Result<DecodedFrame, DecodeErr
             })
         }
         other => Err(DecodeError::UnknownFrameType(other.to_string())),
-    }
+    }?;
+    Ok((frame, None))
 }
 
 // ─── per-frame decoders ────────────────────────────────────────────
@@ -364,9 +413,18 @@ fn decode_commit(
     body: &BTreeMap<String, LexValue>,
     relay: &str,
 ) -> Result<DecodedFrame, DecodeError> {
+    decode_commit_with_proof(body, relay, false).map(|(frame, _)| frame)
+}
+
+fn decode_commit_with_proof(
+    body: &BTreeMap<String, LexValue>,
+    relay: &str,
+    attach: bool,
+) -> Result<(DecodedFrame, Option<Proof>), DecodeError> {
     let seq = map_seq(body)?;
     let repo = map_str(body, "repo")?.to_string();
-    let commit_cid = map_cid(body, "commit")?.to_string();
+    let commit_ref = map_cid(body, "commit")?;
+    let commit_cid = commit_ref.to_string();
     let rev = map_str(body, "rev")?.to_string();
     // `since` is informational for consumers: a missing or non-string
     // value becomes null rather than failing the whole commit.
@@ -431,18 +489,27 @@ fn decode_commit(
         });
     }
 
-    Ok(DecodedFrame::Event {
-        event: Event::Commit(CommitEvent {
-            repo,
-            commit: commit_cid,
-            rev,
-            since,
-            ops,
-            time,
-            relay: relay.into(),
-        }),
-        seq,
-    })
+    // The blocks were only needed to decode the records, unless a
+    // verifier is going to check the commit against them.
+    let proof = attach.then(|| Proof {
+        commit: Some(commit_ref.clone()),
+        blocks: block_map,
+    });
+    Ok((
+        DecodedFrame::Event {
+            event: Event::Commit(CommitEvent {
+                repo,
+                commit: commit_cid,
+                rev,
+                since,
+                ops,
+                time,
+                relay: relay.into(),
+            }),
+            seq,
+        },
+        proof,
+    ))
 }
 
 fn decode_identity(
@@ -558,8 +625,9 @@ pub(crate) fn sync_frame_for_tests(did: &str, rev: Option<&str>, seq: u64) -> Ve
 fn decode_sync(
     body: &BTreeMap<String, LexValue>,
     relay: &str,
-) -> Result<DecodedFrame, DecodeError> {
-    Ok(DecodedFrame::Sync {
+    attach: bool,
+) -> Result<(DecodedFrame, Option<Proof>), DecodeError> {
+    let frame = DecodedFrame::Sync {
         event: SyncEvent {
             did: map_str(body, "did")?.to_string(),
             rev: map_str(body, "rev")?.to_string(),
@@ -567,7 +635,26 @@ fn decode_sync(
             relay: relay.into(),
         },
         seq: map_seq(body)?,
-    })
+    };
+    // A `#sync` carries its commit as a CAR in `blocks`, the commit
+    // being the CAR's root. Without a verifier the field is not read at
+    // all. With one, a sync whose `blocks` is missing or unreadable
+    // still decodes, with nothing to verify it against, and the
+    // verifier treats that as a failed verification.
+    let proof = attach.then(|| {
+        let parsed = match body.get("blocks") {
+            Some(LexValue::Bytes(bytes)) => read_car(bytes).ok(),
+            _ => None,
+        };
+        match parsed {
+            Some((roots, blocks)) => Proof {
+                commit: roots.into_iter().next(),
+                blocks,
+            },
+            None => Proof::default(),
+        }
+    });
+    Ok((frame, proof))
 }
 
 /// Extract the firehose `seq` field as `u64`. The wire type is CBOR
@@ -644,10 +731,25 @@ fn lex_to_json_bounded(v: &LexValue, depth: u32) -> Result<serde_json::Value, De
 /// - Byte-length truncation at the end of the frame. Same reasoning:
 ///   decode_all sees it, we don't try to double-validate.
 pub(crate) fn preflight_scan(bytes: &[u8], max_depth: u32) -> Result<usize, DecodeError> {
-    // Stack: remaining items at each nesting level, outermost first.
     // The top-level of a firehose frame is two items (header + body).
+    preflight_scan_items(bytes, 2, max_depth)
+}
+
+/// [`preflight_scan`] for one CAR block (a commit, an MST node, a
+/// record): a single top-level DAG-CBOR value. Run it before handing a
+/// block from an untrusted CAR to a recursive decoder.
+pub(crate) fn preflight_scan_block(bytes: &[u8], max_depth: u32) -> Result<usize, DecodeError> {
+    preflight_scan_items(bytes, 1, max_depth)
+}
+
+fn preflight_scan_items(
+    bytes: &[u8],
+    top_level_items: u64,
+    max_depth: u32,
+) -> Result<usize, DecodeError> {
+    // Stack: remaining items at each nesting level, outermost first.
     let mut stack: Vec<u64> = Vec::with_capacity(16);
-    stack.push(2);
+    stack.push(top_level_items);
 
     let mut pos = 0usize;
 
@@ -1014,13 +1116,13 @@ pub fn spawn(
             // not the stack-overflow attack (which is blocked by
             // the preflight-depth scan in `decode_frame` itself).
             let decode_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                decode_frame(&bytes, &relay)
+                decode_frame_with_proof(&bytes, &relay, policies.attach_proofs)
             }));
 
-            let frame = match decode_result {
-                Ok(Ok(frame)) => {
+            let (frame, proof) = match decode_result {
+                Ok(Ok(decoded)) => {
                     consecutive_errors = 0;
-                    frame
+                    decoded
                 }
                 Ok(Err(e)) => {
                     stats.decode_errors += 1;
@@ -1075,15 +1177,15 @@ pub fn spawn(
 
             match frame {
                 DecodedFrame::Event { event, seq } => {
-                    if event_tx.send(PublishOp::Publish(event, seq)).await.is_err() {
+                    if event_tx.send(outgoing(event, seq, proof)).await.is_err() {
                         debug!("decoder: downstream channel closed");
                         break;
                     }
                     stats.events_out += 1;
                 }
-                DecodedFrame::Sync { event, seq } if policies.publish_sync => {
+                DecodedFrame::Sync { event, seq } if policies.sync_is_forwarded() => {
                     if event_tx
-                        .send(PublishOp::Publish(Event::Sync(event), seq))
+                        .send(outgoing(Event::Sync(event), seq, proof))
                         .await
                         .is_err()
                     {
@@ -1211,6 +1313,16 @@ pub fn spawn(
     });
 
     DecoderHandle { task }
+}
+
+/// What the decoder sends for a decoded event: with verification
+/// material it goes to the verifier as [`PublishOp::Verify`], without
+/// it as a plain [`PublishOp::Publish`].
+fn outgoing(event: Event, seq: u64, proof: Option<Proof>) -> PublishOp {
+    match proof {
+        Some(proof) => PublishOp::Verify(event, seq, Box::new(proof)),
+        None => PublishOp::Publish(event, seq),
+    }
 }
 
 fn hex_prefix(b: &[u8], n: usize) -> String {
@@ -1861,9 +1973,11 @@ mod tests {
 
     fn policies(stale: StaleCursorPolicy, proto: ProtocolErrorPolicy) -> DecoderPolicies {
         DecoderPolicies {
+            attach_proofs: false,
             on_stale_cursor: stale,
             on_protocol_error: proto,
             publish_sync: false,
+            forward_sync: false,
             publish_resume: false,
         }
     }

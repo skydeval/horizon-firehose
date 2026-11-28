@@ -6,7 +6,7 @@
 #   1. `builder` — `rust:1.95-bookworm`. Matches our dev toolchain so
 #      the image compiles whatever the tree actually uses rather than
 #      whatever the manifest's MSRV claim allows. (Cargo.toml claims
-#      1.88 — proto-blue's effective minimum for let-chains — but we
+#      1.90 — the minimum redb declares — but we
 #      develop on 1.95; pinning the image at the lower MSRV would
 #      work today but drifts from dev and risks silently reintroducing
 #      feature gates.) Debian 12 glibc is ABI-compatible with the
@@ -80,7 +80,7 @@ LABEL org.opencontainers.image.title="horizon-firehose"
 LABEL org.opencontainers.image.description="Rust ATProto firehose consumer with CBOR/CAR decoding, per-relay failover, and Redis stream publishing"
 LABEL org.opencontainers.image.source="https://github.com/skydeval/horizon-firehose"
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
-LABEL org.opencontainers.image.authors="Chrysanthemum Heart <chrys@chrysanthemum.dev>"
+LABEL org.opencontainers.image.authors="skydeval <skydeval@mail.nearhorizon.app>"
 
 WORKDIR /app
 

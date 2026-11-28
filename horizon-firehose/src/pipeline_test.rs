@@ -96,6 +96,7 @@ async fn pipeline_publishes_every_fixture_event_and_advances_cursor() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         router_in_rx,
         pub_in_tx,
@@ -158,6 +159,7 @@ async fn pipeline_with_filter_drops_non_matching_commits() {
         RouterOptions {
             record_types: vec!["app.bsky.feed.post".into()],
             forward_opless_commits: false,
+            tracked: None,
         },
         router_in_rx,
         pub_in_tx,
@@ -238,6 +240,7 @@ async fn pipeline_maxlen_trims_but_cursor_reflects_all_publishes() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         router_in_rx,
         pub_in_tx,
@@ -327,6 +330,7 @@ async fn pipeline_recovers_from_transient_redis_outage_without_losing_events() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         router_in_rx,
         pub_in_tx,

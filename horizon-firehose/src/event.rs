@@ -23,7 +23,8 @@
 //! - Unknown record `$type` values: the record body is a
 //!   `serde_json::Value` so unknown shapes round-trip unchanged.
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -67,6 +68,20 @@ impl Event {
         }
     }
 
+    /// The DID the event is about: `repo` on a commit, `did` on the
+    /// other frame types. `None` for `resume`, which is about a relay.
+    pub fn did(&self) -> Option<&str> {
+        match self {
+            Event::Commit(e) => Some(&e.repo),
+            Event::Identity(e) => Some(&e.did),
+            Event::Account(e) => Some(&e.did),
+            Event::Handle(e) => Some(&e.did),
+            Event::Tombstone(e) => Some(&e.did),
+            Event::Sync(e) => Some(&e.did),
+            Event::Resume(_) => None,
+        }
+    }
+
     pub fn to_json_bytes(&self) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(self)
     }
@@ -78,14 +93,19 @@ impl Event {
     /// brace is always valid and avoids building a `serde_json::Value`
     /// per event.
     pub fn to_json_bytes_with_cap(&self, cap_field: &[u8]) -> serde_json::Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec(self)?;
-        debug_assert_eq!(bytes.last(), Some(&b'}'));
-        bytes.pop();
-        bytes.push(b',');
-        bytes.extend_from_slice(cap_field);
-        bytes.push(b'}');
-        Ok(bytes)
+        Ok(splice_cap(serde_json::to_vec(self)?, cap_field))
     }
+}
+
+/// Append `cap_field` (`"_cap":{…}`) as the last key of a serialised,
+/// non-empty JSON object.
+fn splice_cap(mut bytes: Vec<u8>, cap_field: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(bytes.last(), Some(&b'}'));
+    bytes.pop();
+    bytes.push(b',');
+    bytes.extend_from_slice(cap_field);
+    bytes.push(b'}');
+    bytes
 }
 
 /// What this sidecar puts on the stream, stamped on every entry as
@@ -104,6 +124,12 @@ pub struct Capabilities {
     pub opless_filtered: bool,
     /// `filter.record_types`.
     pub record_types: Vec<String>,
+    /// `repos.mode = "tracked"`.
+    pub tracked: bool,
+    /// `repos.backfill` in tracked mode.
+    pub backfill: bool,
+    /// `verify.mode = "drop"`.
+    pub verified: bool,
 }
 
 impl Capabilities {
@@ -119,6 +145,16 @@ impl Capabilities {
         }
         if self.opless_filtered {
             caps.push("oplessFiltered");
+        }
+        // 0.3.0 caps, appended after the 0.2.0 ones in this order.
+        if self.tracked {
+            caps.push("tracked");
+        }
+        if self.backfill {
+            caps.push("backfill");
+        }
+        if self.verified {
+            caps.push("verified");
         }
         caps
     }
@@ -139,7 +175,11 @@ impl Capabilities {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A `#commit` frame. Serialised by hand (below) so the entry carries
+/// `"live": true` just before `_relay` without a struct field that
+/// could ever hold `false`: every `commit` entry is a live event.
+/// Snapshot records travel in [`BackfillEvent`] instead.
+#[derive(Debug, Clone, Deserialize)]
 pub struct CommitEvent {
     pub repo: String,
     pub commit: String,
@@ -155,12 +195,105 @@ pub struct CommitEvent {
     pub relay: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Serialize for CommitEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("CommitEvent", 8)?;
+        st.serialize_field("repo", &self.repo)?;
+        st.serialize_field("commit", &self.commit)?;
+        st.serialize_field("rev", &self.rev)?;
+        st.serialize_field("since", &self.since)?;
+        st.serialize_field("ops", &self.ops)?;
+        st.serialize_field("time", &self.time)?;
+        st.serialize_field("live", &true)?;
+        st.serialize_field("_relay", &self.relay)?;
+        st.end()
+    }
+}
+
+/// One record operation. `path` is `collection/rkey`; the serialised
+/// form also carries the two halves as `collection` and `rkey`, placed
+/// just after `path`, so a delete is self-describing without parsing.
+/// They are derived at serialisation time and cannot disagree with
+/// `path`.
+#[derive(Debug, Clone, Deserialize)]
 pub struct Operation {
     pub action: String,
     pub path: String,
     pub cid: Option<String>,
     pub record: Option<serde_json::Value>,
+}
+
+impl Operation {
+    /// `(collection, rkey)` split from `path` at the first `/`. A path
+    /// with no `/` is all collection, with an empty rkey.
+    pub fn collection_and_rkey(&self) -> (&str, &str) {
+        self.path.split_once('/').unwrap_or((&self.path, ""))
+    }
+}
+
+impl Serialize for Operation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (collection, rkey) = self.collection_and_rkey();
+        let mut st = serializer.serialize_struct("Operation", 6)?;
+        st.serialize_field("action", &self.action)?;
+        st.serialize_field("path", &self.path)?;
+        st.serialize_field("collection", collection)?;
+        st.serialize_field("rkey", rkey)?;
+        st.serialize_field("cid", &self.cid)?;
+        st.serialize_field("record", &self.record)?;
+        st.end()
+    }
+}
+
+/// One chunk of a repo snapshot, published as a `backfill` entry with
+/// no stream-level `seq`. Chunks of one generation are numbered
+/// contiguously from 0 and the final one has `last: true`; an empty
+/// repo is a single chunk with no ops. Every op is a `create`. The
+/// serialised form ends with `"live": false, "_relay": null`.
+#[derive(Debug, Clone)]
+pub struct BackfillEvent {
+    /// The repo's DID.
+    pub repo: String,
+    /// CID of the commit the snapshot was taken at.
+    pub commit: String,
+    /// Rev of that commit.
+    pub rev: String,
+    /// Backfill generation, serialised as `gen`.
+    pub generation: u64,
+    /// 0-based index within this generation.
+    pub chunk: u64,
+    pub last: bool,
+    pub ops: Vec<Operation>,
+    /// When the repo was fetched.
+    pub time: String,
+}
+
+impl BackfillEvent {
+    /// Stream-field `type` of a backfill entry.
+    pub const TYPE_NAME: &'static str = "backfill";
+
+    /// Serialise with `_cap` as the last key, like
+    /// [`Event::to_json_bytes_with_cap`].
+    pub fn to_json_bytes_with_cap(&self, cap_field: &[u8]) -> serde_json::Result<Vec<u8>> {
+        Ok(splice_cap(serde_json::to_vec(self)?, cap_field))
+    }
+}
+
+impl Serialize for BackfillEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("BackfillEvent", 10)?;
+        st.serialize_field("repo", &self.repo)?;
+        st.serialize_field("commit", &self.commit)?;
+        st.serialize_field("rev", &self.rev)?;
+        st.serialize_field("gen", &self.generation)?;
+        st.serialize_field("chunk", &self.chunk)?;
+        st.serialize_field("last", &self.last)?;
+        st.serialize_field("ops", &self.ops)?;
+        st.serialize_field("time", &self.time)?;
+        st.serialize_field("live", &false)?;
+        st.serialize_field("_relay", &None::<&str>)?;
+        st.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +446,7 @@ mod tests {
             resume: true,
             opless_filtered: true,
             record_types: vec!["app.bsky.feed.post".into()],
+            ..Capabilities::default()
         };
         assert_eq!(
             all.to_json(),
@@ -396,5 +530,241 @@ mod tests {
         let v = serde_json::to_value(&ev).unwrap();
         assert!(v.as_object().unwrap().contains_key("handle"));
         assert!(v["handle"].is_null());
+    }
+
+    // ─── 0.3.0: additive fields, backfill entries, new caps ───────────
+
+    /// The 0.2.0 layout of a commit entry, kept only to pin what
+    /// "additive" means.
+    #[derive(Serialize)]
+    struct CommitV02<'a> {
+        repo: &'a str,
+        commit: &'a str,
+        rev: &'a str,
+        since: &'a Option<String>,
+        ops: Vec<OperationV02<'a>>,
+        time: &'a str,
+        #[serde(rename = "_relay")]
+        relay: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct OperationV02<'a> {
+        action: &'a str,
+        path: &'a str,
+        cid: &'a Option<String>,
+        record: &'a Option<serde_json::Value>,
+    }
+
+    fn sample_commit() -> CommitEvent {
+        CommitEvent {
+            repo: "did:plc:abc".into(),
+            commit: "bafycommit".into(),
+            rev: "3kxxx".into(),
+            since: None,
+            ops: vec![
+                Operation {
+                    action: "create".into(),
+                    path: "app.bsky.feed.post/3kaaa".into(),
+                    cid: Some("bafyrecord".into()),
+                    record: Some(json!({"$type": "app.bsky.feed.post", "text": "hi"})),
+                },
+                Operation {
+                    action: "delete".into(),
+                    path: "app.bsky.feed.like/3kbbb".into(),
+                    cid: None,
+                    record: None,
+                },
+            ],
+            time: "2026-04-19T00:00:00.000Z".into(),
+            relay: "ws://relay.test".into(),
+        }
+    }
+
+    #[test]
+    fn commit_serialises_live_before_relay_and_collection_rkey_after_path() {
+        let bytes = Event::Commit(sample_commit()).to_json_bytes().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"repo":"did:plc:abc","commit":"bafycommit","rev":"3kxxx","since":null,"ops":["#,
+                r#"{"action":"create","path":"app.bsky.feed.post/3kaaa","#,
+                r#""collection":"app.bsky.feed.post","rkey":"3kaaa","cid":"bafyrecord","#,
+                r#""record":{"$type":"app.bsky.feed.post","text":"hi"}},"#,
+                r#"{"action":"delete","path":"app.bsky.feed.like/3kbbb","#,
+                r#""collection":"app.bsky.feed.like","rkey":"3kbbb","cid":null,"record":null}],"#,
+                r#""time":"2026-04-19T00:00:00.000Z","live":true,"_relay":"ws://relay.test"}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn commit_without_the_additive_fields_is_byte_identical_to_the_0_2_0_layout() {
+        let c = sample_commit();
+        let new = String::from_utf8(Event::Commit(c.clone()).to_json_bytes().unwrap()).unwrap();
+        let old = serde_json::to_string(&CommitV02 {
+            repo: &c.repo,
+            commit: &c.commit,
+            rev: &c.rev,
+            since: &c.since,
+            ops: c
+                .ops
+                .iter()
+                .map(|o| OperationV02 {
+                    action: &o.action,
+                    path: &o.path,
+                    cid: &o.cid,
+                    record: &o.record,
+                })
+                .collect(),
+            time: &c.time,
+            relay: &c.relay,
+        })
+        .unwrap();
+        // Cut exactly the three additive fields out of the new bytes.
+        let mut stripped = new.replace(r#""live":true,"#, "");
+        for op in &c.ops {
+            let (collection, rkey) = op.collection_and_rkey();
+            stripped = stripped.replacen(
+                &format!(r#""collection":"{collection}","rkey":"{rkey}","#),
+                "",
+                1,
+            );
+        }
+        assert_ne!(new, old, "the additive fields must be present");
+        assert_eq!(stripped, old);
+    }
+
+    #[test]
+    fn non_commit_events_serialise_exactly_as_in_0_2_0() {
+        let id = Event::Identity(IdentityEvent {
+            did: "did:plc:abc".into(),
+            handle: None,
+            relay: "ws://r".into(),
+        });
+        assert_eq!(
+            String::from_utf8(id.to_json_bytes().unwrap()).unwrap(),
+            r#"{"did":"did:plc:abc","handle":null,"_relay":"ws://r"}"#
+        );
+        let acct = Event::Account(AccountEvent {
+            did: "did:plc:abc".into(),
+            active: false,
+            status: Some("takendown".into()),
+            relay: "ws://r".into(),
+        });
+        assert_eq!(
+            String::from_utf8(acct.to_json_bytes().unwrap()).unwrap(),
+            r#"{"did":"did:plc:abc","active":false,"status":"takendown","_relay":"ws://r"}"#
+        );
+    }
+
+    #[test]
+    fn collection_and_rkey_split_at_the_first_slash() {
+        let op = |path: &str| Operation {
+            action: "delete".into(),
+            path: path.into(),
+            cid: None,
+            record: None,
+        };
+        assert_eq!(op("a.b.c/xyz").collection_and_rkey(), ("a.b.c", "xyz"));
+        assert_eq!(op("a.b.c/x/y").collection_and_rkey(), ("a.b.c", "x/y"));
+        assert_eq!(op("noslash").collection_and_rkey(), ("noslash", ""));
+    }
+
+    #[test]
+    fn commit_round_trips_through_its_own_json() {
+        // The serialised form (with the derived fields) must read back
+        // into the same event.
+        let bytes = Event::Commit(sample_commit()).to_json_bytes().unwrap();
+        let back: CommitEvent = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.ops.len(), 2);
+        assert_eq!(back.ops[1].path, "app.bsky.feed.like/3kbbb");
+        assert_eq!(
+            Event::Commit(back).to_json_bytes().unwrap(),
+            bytes,
+            "re-serialising must reproduce the same bytes"
+        );
+    }
+
+    #[test]
+    fn backfill_entry_has_the_documented_field_order_and_null_relay() {
+        let ev = BackfillEvent {
+            repo: "did:plc:abc".into(),
+            commit: "bafycommit".into(),
+            rev: "3kxxx".into(),
+            generation: 7,
+            chunk: 0,
+            last: true,
+            ops: vec![Operation {
+                action: "create".into(),
+                path: "app.bsky.feed.post/3kaaa".into(),
+                cid: Some("bafyrecord".into()),
+                record: Some(json!({"text": "hi"})),
+            }],
+            time: "2026-11-27T00:00:00.000Z".into(),
+        };
+        let cap = Capabilities {
+            tracked: true,
+            backfill: true,
+            ..Capabilities::default()
+        };
+        let text =
+            String::from_utf8(ev.to_json_bytes_with_cap(&cap.field_bytes()).unwrap()).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"repo":"did:plc:abc","commit":"bafycommit","rev":"3kxxx","gen":7,"chunk":0,"#,
+                r#""last":true,"ops":[{"action":"create","path":"app.bsky.feed.post/3kaaa","#,
+                r#""collection":"app.bsky.feed.post","rkey":"3kaaa","cid":"bafyrecord","#,
+                r#""record":{"text":"hi"}}],"time":"2026-11-27T00:00:00.000Z","live":false,"#,
+                r#""_relay":null,"_cap":{"caps":["tracked","backfill"],"v":1}}"#,
+            )
+        );
+        assert_eq!(BackfillEvent::TYPE_NAME, "backfill");
+    }
+
+    #[test]
+    fn empty_repo_backfill_is_one_entry_with_no_ops() {
+        let ev = BackfillEvent {
+            repo: "did:plc:abc".into(),
+            commit: "bafycommit".into(),
+            rev: "3kxxx".into(),
+            generation: 1,
+            chunk: 0,
+            last: true,
+            ops: vec![],
+            time: "t".into(),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["ops"], json!([]));
+        assert_eq!(v["last"], true);
+        assert_eq!(v["live"], false);
+        assert!(v["_relay"].is_null());
+    }
+
+    #[test]
+    fn new_caps_follow_the_0_2_0_caps_in_fixed_order_and_v_stays_1() {
+        let all = Capabilities {
+            sync: true,
+            resume: true,
+            opless_filtered: true,
+            tracked: true,
+            backfill: true,
+            verified: true,
+            record_types: vec![],
+        };
+        assert_eq!(
+            all.to_json(),
+            json!({
+                "v": 1,
+                "caps": ["sync", "resume", "oplessFiltered", "tracked", "backfill", "verified"],
+            })
+        );
+        // Defaults are unchanged from 0.2.0, byte for byte.
+        assert_eq!(
+            Capabilities::default().field_bytes(),
+            br#""_cap":{"caps":[],"v":1}"#.to_vec()
+        );
     }
 }

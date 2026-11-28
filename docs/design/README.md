@@ -6,16 +6,22 @@ decodes the CBOR/CAR frames into structured events, and publishes them
 as JSON to a Redis stream. Any number of downstream services can then
 read that stream independently through Redis consumer groups.
 
+Since 0.3.0 it can also follow a chosen set of accounts instead of the
+whole network, backfill each account's existing records when it is
+added, verify commit signatures, and serve the stream itself over a
+WebSocket so that Redis is not needed. All of that is optional and off
+by default.
+
 These pages describe the system as it is built today. They are written
 for people who want to run it, change it, or understand why it behaves
 the way it does.
 
 | Page | Covers |
 | --- | --- |
-| [architecture.md](architecture.md) | The pipeline, its tasks and channels, backpressure, shutdown |
-| [cursors-and-relays.md](cursors-and-relays.md) | Cursor semantics, relay failover, reconnects, the replay guard |
-| [event-format.md](event-format.md) | The event JSON schema, Redis stream layout, metrics |
-| [hardening.md](hardening.md) | Hostile-frame defences, TLS, credential handling |
+| [architecture.md](architecture.md) | The pipeline, its tasks and channels, tracked repos and backfill, backpressure, shutdown |
+| [cursors-and-relays.md](cursors-and-relays.md) | Cursor semantics, relay failover, reconnects, the replay guard, cursors without Redis |
+| [event-format.md](event-format.md) | The event JSON schema, `backfill` entries, the Redis stream layout, the WebSocket stream protocol, metrics |
+| [hardening.md](hardening.md) | Hostile-frame and hostile-repo defences, signature verification, fetch targets, the HTTP server, TLS, credential handling |
 | [review-history.md](review-history.md) | How the design was reviewed and what changed because of it |
 
 Configuration and operations are covered in
@@ -67,13 +73,37 @@ indexer, not only the stack it was built for.
     indexer track each repo's rev chain and every loss point exactly.
     All three are off by default, so an existing deployment's stream
     is unchanged apart from `_cap`.
+12. **Following chosen accounts (0.3.0).** Repos can be added and
+    removed at runtime through a local admin API; everything else is
+    dropped right after decoding.
+13. **Backfill with a gapless handoff (0.3.0).** When a repo is added,
+    its existing records are published first and its live events
+    after, with no live event lost in between and every entry marked
+    as live or backfill.
+14. **Redis optional (0.3.0).** A built-in WebSocket server with client
+    acknowledgements and a durable on-disk outbox can replace the Redis
+    stream.
+15. **Signature verification (0.3.0).** Commit signatures and the
+    operations they cover can be checked, and failing events left out.
+16. **Old configs keep working.** A 0.2.0 config loads unchanged in
+    0.3.0 and produces the same stream apart from three added JSON
+    fields.
 
 ## Non-goals
 
-- **Writing to a database.** horizon-firehose publishes to Redis and
+- **Writing to a database.** horizon-firehose publishes a stream and
   stops there. Indexing is a downstream concern.
-- **Removing Redis.** Redis is the fan-out point that lets several
-  independent consumers share one firehose connection.
+- **Fan-out without Redis.** Redis remains the way to let several
+  independent consumers share one firehose connection. The WebSocket
+  output serves one acknowledging consumer per instance.
+- **Proving a commit is complete.** Verification checks a commit's
+  signature and each listed operation against the signed tree. It does
+  not prove that the list is the whole change (the `prevData` chain).
+- **Discovering repos.** Accounts to follow are named by the operator.
+  There is no "every repo with records in collection X" or "every repo
+  on a PDS".
+- **Reconciling deletions.** After a re-backfill, removing records that
+  no longer exist is the consumer's job, using the complete snapshot.
 - **Custom lexicon handling.** Records with unknown `$type` values pass
   through as generic JSON. Typed handling of custom lexicons is future
   work.
@@ -111,6 +141,9 @@ Known open items:
 
 ## Future work
 
+- Streaming repo parsing, so a backfill does not hold a whole repo in
+  memory.
+- Several acknowledging consumers on the WebSocket output.
 - A Rust replacement for the downstream Postgres worker. Running it in
   the same process would allow in-memory hand-off instead of
   JSON-over-Redis, while Redis stays for other consumers.

@@ -781,8 +781,8 @@ pub(crate) async fn build_connect_url(cursors: &Cursors, relay: &str) -> String 
 /// SDK as a static URL. The SDK's internal reconnect re-dialled that
 /// same URL, so after a 60 s stall the relay was asked for the cursor
 /// from the supervisor's *last* connect — up to a day old — and
-/// replayed everything since (prism: ~32 M events from bsky, ~36 M
-/// from blacksky, at ~8 k/s each). Resolving the URL per dial makes
+/// replayed everything since (in production, roughly 32 M and 36 M
+/// events from two relays, at ~8 k/s each). Resolving the URL per dial makes
 /// every reconnect, internal or supervisor-driven, resume from the
 /// cursor the publisher last confirmed.
 ///
@@ -1736,7 +1736,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn reconnect_after_stall_uses_latest_saved_cursor() {
-        // The prism incident: the SDK's internal reconnect after a
+        // The October 2026 incident: the SDK's internal reconnect after a
         // `per_recv_timeout` stall re-dialled the URL built at the
         // supervisor's last connect, with a day-old cursor. Here the
         // cursor advances between the first dial and the stall; the

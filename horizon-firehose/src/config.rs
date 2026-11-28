@@ -40,13 +40,17 @@ pub const CONFIG_PATH_ENV: &str = "HF_CONFIG_PATH";
 pub struct Config {
     pub config_version: u32,
 
-    // `[relay]` and `[redis]` are required: silent defaults here would
-    // point operators at the wrong relay or the wrong cache and only
-    // surface as a connection failure at runtime. The other sections
-    // below are tuning dials with universal defaults and may be
-    // omitted. See DESIGN.md §4 "required vs. optional sections".
+    // `[relay]` is required: a silent default here would point
+    // operators at the wrong relay and only surface as a connection
+    // failure at runtime. `[redis]` is required for the same reason
+    // whenever `output.kind = "redis"` (the default), which
+    // `validate` enforces; it may be omitted only with
+    // `output.kind = "websocket"`. The other sections below are tuning
+    // dials with universal defaults and may be omitted. See DESIGN.md
+    // §4 "required vs. optional sections".
     pub relay: RelayConfig,
-    pub redis: RedisConfig,
+    #[serde(default)]
+    pub redis: Option<RedisConfig>,
 
     #[serde(default)]
     pub filter: FilterConfig,
@@ -59,6 +63,23 @@ pub struct Config {
 
     #[serde(default)]
     pub logging: LoggingConfig,
+
+    // 0.3.0 sections. All optional; a file without them behaves as
+    // 0.2.0 did.
+    #[serde(default)]
+    pub repos: ReposConfig,
+
+    #[serde(default)]
+    pub state: StateConfig,
+
+    #[serde(default)]
+    pub output: OutputConfig,
+
+    #[serde(default)]
+    pub server: ServerConfig,
+
+    #[serde(default)]
+    pub verify: VerifyConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -88,7 +109,8 @@ pub struct RedisConfig {
     pub cleanup_unknown_cursors: bool,
 }
 
-// No `Default` impl: `[redis]` is required, same rationale as `[relay]`.
+// No `Default` impl: `[redis]` is required with `output.kind = "redis"`,
+// same rationale as `[relay]`.
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -208,6 +230,208 @@ pub enum LogFormat {
     Pretty,
 }
 
+/// `[repos]`: which repos are followed, and how they are backfilled.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReposConfig {
+    /// `all` follows the whole network (0.2.0 behaviour); `tracked`
+    /// follows only the repos added at startup or through the admin API.
+    pub mode: ReposMode,
+    /// DIDs added at startup if absent. Removing a DID here does not
+    /// untrack it. Ignored, with a startup WARN, when `mode = "all"`.
+    pub dids: Vec<String>,
+    /// Backfill each repo when it is added (tracked mode only).
+    pub backfill: bool,
+    pub backfill_concurrency: u32,
+    /// Target serialised size of one backfill entry. Must be below
+    /// `publisher.max_event_size_bytes` when backfill is in use.
+    pub backfill_entry_bytes: u64,
+    pub max_car_bytes: u64,
+    pub fetch_timeout_seconds: u64,
+    pub max_buffer_events_per_repo: u64,
+    /// Pipeline items per backfill item when both are ready.
+    pub backfill_share: u32,
+    pub desynced_retry_hours: u64,
+    /// Lift the restrictions on where a repo (and a `did:web` document)
+    /// may be fetched from. By default a fetch target must be `https`
+    /// and must resolve only to public addresses. For local development
+    /// and test PDSes; logged with a startup WARN.
+    pub allow_private_fetch: bool,
+}
+
+impl Default for ReposConfig {
+    fn default() -> Self {
+        Self {
+            mode: ReposMode::All,
+            dids: Vec::new(),
+            backfill: true,
+            backfill_concurrency: 4,
+            backfill_entry_bytes: 524_288,
+            max_car_bytes: 268_435_456,
+            fetch_timeout_seconds: 300,
+            max_buffer_events_per_repo: 100_000,
+            backfill_share: 4,
+            desynced_retry_hours: 24,
+            allow_private_fetch: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReposMode {
+    All,
+    Tracked,
+}
+
+impl ReposMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReposMode::All => "all",
+            ReposMode::Tracked => "tracked",
+        }
+    }
+}
+
+/// `[state]`: the embedded state store (one file in `dir`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct StateConfig {
+    /// Directory holding the state store. Required when
+    /// `repos.mode = "tracked"` or `output.kind = "websocket"`; empty
+    /// means unset.
+    pub dir: String,
+    /// How often non-durable writes are made durable.
+    pub flush_interval_ms: u64,
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            flush_interval_ms: 100,
+        }
+    }
+}
+
+/// `[output]`: where events go.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutputConfig {
+    pub kind: OutputKind,
+    /// WebSocket output: retained outbox entries.
+    pub max_entries: u64,
+    /// WebSocket output: retention ceiling while an ack position
+    /// exists.
+    pub max_unacked_entries: u64,
+    /// WebSocket output: unacked entries sent before waiting for an
+    /// ack.
+    pub max_in_flight: u64,
+    /// WebSocket output: allow `?mode=tail` connections beside the
+    /// acking client.
+    pub allow_multiple_clients: bool,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            kind: OutputKind::Redis,
+            max_entries: 500_000,
+            max_unacked_entries: 5_000_000,
+            max_in_flight: 1000,
+            allow_multiple_clients: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    Redis,
+    Websocket,
+}
+
+impl OutputKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputKind::Redis => "redis",
+            OutputKind::Websocket => "websocket",
+        }
+    }
+}
+
+/// `[server]`: the local HTTP listener (admin API and WebSocket
+/// stream). Started only when `repos.mode = "tracked"` or
+/// `output.kind = "websocket"`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// `ip:port` to listen on.
+    pub bind: String,
+    /// Bearer token for every route except `GET /health`. Empty means
+    /// no authentication, which is allowed only on a loopback bind
+    /// (or with `allow_insecure_bind`).
+    pub token: String,
+    pub allow_insecure_bind: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:2480".to_string(),
+            token: String::new(),
+            allow_insecure_bind: false,
+        }
+    }
+}
+
+/// `[verify]`: commit signature verification.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct VerifyConfig {
+    pub mode: VerifyMode,
+    pub plc_url: String,
+    /// Entries older than this are served while refreshed in the
+    /// background.
+    pub did_cache_ttl_seconds: u64,
+    /// Most DID documents kept in memory. Past it, the one used least
+    /// recently is dropped.
+    pub did_cache_max_entries: u64,
+    pub resolve_timeout_ms: u64,
+    pub resolve_concurrency: u32,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            mode: VerifyMode::Off,
+            plc_url: "https://plc.directory".to_string(),
+            did_cache_ttl_seconds: 3600,
+            did_cache_max_entries: 100_000,
+            resolve_timeout_ms: 5000,
+            resolve_concurrency: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyMode {
+    Off,
+    Warn,
+    Drop,
+}
+
+impl VerifyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyMode::Off => "off",
+            VerifyMode::Warn => "warn",
+            VerifyMode::Drop => "drop",
+        }
+    }
+}
+
 impl Config {
     /// Resolve which config path to use, honouring `HF_CONFIG_PATH`
     /// or falling back to `./config.toml`.
@@ -268,16 +492,28 @@ impl Config {
             ));
         }
 
-        validate_redis_url("redis.url", &self.redis.url)?;
-        if self.redis.stream_key.is_empty() {
-            return Err(Error::ConfigValidation(
-                "redis.stream_key must not be empty".into(),
-            ));
-        }
-        if self.redis.max_stream_len == 0 {
-            return Err(Error::ConfigValidation(
-                "redis.max_stream_len must be > 0".into(),
-            ));
+        // `[redis]` is required, and validated as it always was, only
+        // when it is the output. With `output.kind = "websocket"` a
+        // leftover `[redis]` section is ignored.
+        if self.output.kind == OutputKind::Redis {
+            let Some(redis) = &self.redis else {
+                return Err(Error::ConfigValidation(
+                    "the [redis] section is required when output.kind = \"redis\" \
+                     (the default); add it, or set output.kind = \"websocket\""
+                        .into(),
+                ));
+            };
+            validate_redis_url("redis.url", &redis.url)?;
+            if redis.stream_key.is_empty() {
+                return Err(Error::ConfigValidation(
+                    "redis.stream_key must not be empty".into(),
+                ));
+            }
+            if redis.max_stream_len == 0 {
+                return Err(Error::ConfigValidation(
+                    "redis.max_stream_len must be > 0".into(),
+                ));
+            }
         }
 
         if self.cursor.save_interval_seconds == 0 {
@@ -303,13 +539,160 @@ impl Config {
             ));
         }
 
+        self.validate_v03_sections()
+    }
+
+    /// Validation of the 0.3.0 sections (`[repos]`, `[state]`,
+    /// `[output]`, `[server]`, `[verify]`). With every section at its
+    /// defaults nothing here can fail, so a 0.2.0 file is unaffected.
+    fn validate_v03_sections(&self) -> Result<()> {
+        let positive = |name: &str, value: u64| {
+            if value == 0 {
+                Err(Error::ConfigValidation(format!("{name} must be > 0")))
+            } else {
+                Ok(())
+            }
+        };
+
+        // [repos]
+        positive(
+            "repos.backfill_concurrency",
+            self.repos.backfill_concurrency.into(),
+        )?;
+        positive(
+            "repos.backfill_entry_bytes",
+            self.repos.backfill_entry_bytes,
+        )?;
+        positive("repos.max_car_bytes", self.repos.max_car_bytes)?;
+        positive(
+            "repos.fetch_timeout_seconds",
+            self.repos.fetch_timeout_seconds,
+        )?;
+        positive(
+            "repos.max_buffer_events_per_repo",
+            self.repos.max_buffer_events_per_repo,
+        )?;
+        positive("repos.backfill_share", self.repos.backfill_share.into())?;
+        positive(
+            "repos.desynced_retry_hours",
+            self.repos.desynced_retry_hours,
+        )?;
+        if self.repos.mode == ReposMode::Tracked {
+            for (i, did) in self.repos.dids.iter().enumerate() {
+                if let Err(e) = proto_blue_syntax::Did::new(did) {
+                    return Err(Error::ConfigValidation(format!(
+                        "repos.dids[{i}] ({did:?}) is not a valid DID: {e}"
+                    )));
+                }
+            }
+            // Only checked when backfill entries can actually be
+            // produced: a 0.2.0 file with a small
+            // `max_event_size_bytes` and no `[repos]` must keep
+            // loading.
+            if self.repos.backfill
+                && self.repos.backfill_entry_bytes >= self.publisher.max_event_size_bytes
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "repos.backfill_entry_bytes ({}) must be < publisher.max_event_size_bytes ({})",
+                    self.repos.backfill_entry_bytes, self.publisher.max_event_size_bytes,
+                )));
+            }
+        }
+
+        // [state]
+        positive("state.flush_interval_ms", self.state.flush_interval_ms)?;
+        if self.state_required() && self.state.dir.trim().is_empty() {
+            return Err(Error::ConfigValidation(
+                "state.dir must be set when repos.mode = \"tracked\" or \
+                 output.kind = \"websocket\" (add a [state] section with dir = \"/path\")"
+                    .into(),
+            ));
+        }
+
+        // [output]
+        positive("output.max_entries", self.output.max_entries)?;
+        positive("output.max_in_flight", self.output.max_in_flight)?;
+        if self.output.max_unacked_entries < self.output.max_entries {
+            return Err(Error::ConfigValidation(format!(
+                "output.max_unacked_entries ({}) must be >= output.max_entries ({})",
+                self.output.max_unacked_entries, self.output.max_entries,
+            )));
+        }
+
+        // [server]
+        let bind = self.server_bind_addr()?;
+        if !bind.ip().is_loopback()
+            && self.server.token.is_empty()
+            && !self.server.allow_insecure_bind
+        {
+            return Err(Error::ConfigValidation(format!(
+                "server.bind ({bind}) is not a loopback address and server.token is empty. \
+                 Set server.token, bind to 127.0.0.1, or set server.allow_insecure_bind = true \
+                 to serve the admin API and stream without authentication."
+            )));
+        }
+
+        // [verify]
+        if !(self.verify.plc_url.starts_with("https://")
+            || self.verify.plc_url.starts_with("http://"))
+        {
+            return Err(Error::ConfigValidation(format!(
+                "verify.plc_url ({:?}) must start with http:// or https://",
+                self.verify.plc_url
+            )));
+        }
+        positive(
+            "verify.did_cache_ttl_seconds",
+            self.verify.did_cache_ttl_seconds,
+        )?;
+        positive(
+            "verify.did_cache_max_entries",
+            self.verify.did_cache_max_entries,
+        )?;
+        positive("verify.resolve_timeout_ms", self.verify.resolve_timeout_ms)?;
+        positive(
+            "verify.resolve_concurrency",
+            self.verify.resolve_concurrency.into(),
+        )?;
+
         Ok(())
+    }
+
+    /// `server.bind` parsed as a socket address.
+    pub fn server_bind_addr(&self) -> Result<std::net::SocketAddr> {
+        self.server.bind.parse().map_err(|e| {
+            Error::ConfigValidation(format!(
+                "server.bind ({:?}) must be an ip:port socket address: {e}",
+                self.server.bind
+            ))
+        })
+    }
+
+    /// Whether this configuration needs the state store (`[state] dir`).
+    pub fn state_required(&self) -> bool {
+        self.repos.mode == ReposMode::Tracked || self.output.kind == OutputKind::Websocket
+    }
+
+    /// Whether the HTTP listener is started. Same condition as the
+    /// state store: the admin API and the WebSocket stream both need
+    /// it.
+    pub fn server_enabled(&self) -> bool {
+        self.state_required()
+    }
+
+    /// `[redis]`, present whenever `output.kind = "redis"` (validated).
+    pub fn redis_output(&self) -> Option<&RedisConfig> {
+        match self.output.kind {
+            OutputKind::Redis => self.redis.as_ref(),
+            OutputKind::Websocket => None,
+        }
     }
 
     /// Host:port form of the Redis URL with any `user:pass@` userinfo
     /// stripped — safe to log under `startup_metrics.redis_url_host`.
-    pub fn redis_url_host(&self) -> String {
-        sanitize_redis_host(&self.redis.url)
+    /// `None` without a Redis output.
+    pub fn redis_url_host(&self) -> Option<String> {
+        self.redis_output().map(|r| sanitize_redis_host(&r.url))
     }
 
     /// The `_cap` stamp this configuration puts on every stream entry.
@@ -319,6 +702,9 @@ impl Config {
             resume: self.publisher.publish_resume,
             opless_filtered: self.filter.forward_opless_commits,
             record_types: self.filter.record_types.clone(),
+            tracked: self.repos.mode == ReposMode::Tracked,
+            backfill: self.repos.mode == ReposMode::Tracked && self.repos.backfill,
+            verified: self.verify.mode == VerifyMode::Drop,
         }
     }
 }
@@ -464,7 +850,7 @@ format = "json"
             let cfg = Config::load(&path).expect("load");
             assert_eq!(cfg.config_version, 1);
             assert_eq!(cfg.relay.url, "wss://bsky.network");
-            assert_eq!(cfg.redis.stream_key, "firehose:events");
+            assert_eq!(cfg.redis.as_ref().unwrap().stream_key, "firehose:events");
             assert_eq!(cfg.cursor.on_stale_cursor, StaleCursorPolicy::LiveTip);
             // Optional key, absent from MINIMAL_CONFIG → default.
             assert_eq!(cfg.cursor.relay_reset_after_seconds, 600);
@@ -509,16 +895,18 @@ format = "json"
         Jail::expect_with(|jail| {
             let body = strip_section(MINIMAL_CONFIG, "[redis]");
             let path = write_config(jail, &body);
+            // 0.3.0: `[redis]` is optional in the schema, but still
+            // required for the default `output.kind = "redis"`, so
+            // this is now a validation error rather than a parse error.
             let err = Config::load(&path).unwrap_err();
             match err {
-                Error::ConfigLoad { source, .. } => {
-                    let msg = source.to_string();
+                Error::ConfigValidation(msg) => {
                     assert!(
-                        msg.contains("redis"),
-                        "expected error message to name `redis`, got: {msg}"
+                        msg.contains("[redis]") && msg.contains("output.kind"),
+                        "expected the message to name [redis] and output.kind, got: {msg}"
                     );
                 }
-                other => panic!("expected ConfigLoad, got {other:?}"),
+                other => panic!("expected ConfigValidation, got {other:?}"),
             }
             Ok(())
         });
@@ -676,7 +1064,7 @@ max_stream_len = 500000
             let path = write_config(jail, MINIMAL_CONFIG);
             jail.set_env("HORIZON_FIREHOSE_REDIS__URL", "redis://override:6380");
             let cfg = Config::load(&path).unwrap();
-            assert_eq!(cfg.redis.url, "redis://override:6380");
+            assert_eq!(cfg.redis.unwrap().url, "redis://override:6380");
             Ok(())
         });
     }
@@ -841,6 +1229,306 @@ max_stream_len = 500000
         assert_eq!(sanitize_redis_host("redis://host?timeout=1"), "host",);
     }
 
+    // ─── 0.3.0 sections ───────────────────────────────────────────────
+
+    /// Every key the 0.2.0 `config.example.toml` documents, and none of
+    /// the 0.3.0 sections.
+    const V02_CONFIG: &str = r#"
+config_version = 1
+
+[relay]
+url = "wss://bsky.network"
+fallbacks = []
+reconnect_initial_delay_ms = 1000
+reconnect_max_delay_ms = 60000
+failover_threshold = 5
+failover_cooldown_seconds = 600
+tls_extra_ca_file = ""
+
+[redis]
+url = "redis://localhost:6379"
+stream_key = "firehose:events"
+max_stream_len = 500000
+cleanup_unknown_cursors = false
+
+[filter]
+record_types = []
+forward_opless_commits = false
+
+[cursor]
+save_interval_seconds = 5
+on_stale_cursor = "live_tip"
+on_protocol_error = "reconnect_from_live_tip"
+relay_reset_after_seconds = 600
+
+[publisher]
+max_event_size_bytes = 1048576
+on_oversize = "skip_with_log"
+publish_sync = false
+publish_resume = false
+
+[logging]
+level = "info"
+format = "json"
+"#;
+
+    fn load_body(body: &str) -> Result<Config> {
+        let mut out = None;
+        Jail::expect_with(|jail| {
+            let path = write_config(jail, body);
+            out = Some(Config::load(&path));
+            Ok(())
+        });
+        out.unwrap()
+    }
+
+    fn validation_message(body: &str) -> String {
+        match load_body(body) {
+            Err(Error::ConfigValidation(msg)) => msg,
+            other => panic!("expected ConfigValidation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_0_2_0_config_loads_unchanged_with_every_new_option_at_its_default() {
+        let cfg = load_body(V02_CONFIG).expect("0.2.0 config must load");
+        assert_eq!(cfg.repos, ReposConfig::default());
+        assert_eq!(cfg.state, StateConfig::default());
+        assert_eq!(cfg.output, OutputConfig::default());
+        assert_eq!(cfg.server, ServerConfig::default());
+        assert_eq!(cfg.verify, VerifyConfig::default());
+        // The defaults are the 0.2.0 behaviour.
+        assert_eq!(cfg.repos.mode, ReposMode::All);
+        assert_eq!(cfg.output.kind, OutputKind::Redis);
+        assert_eq!(cfg.verify.mode, VerifyMode::Off);
+        assert!(!cfg.state_required());
+        assert!(!cfg.server_enabled());
+        assert_eq!(cfg.redis_output().unwrap().stream_key, "firehose:events");
+        // And the `_cap` stamp is the 0.2.0 stamp.
+        assert_eq!(
+            cfg.capabilities().to_json(),
+            serde_json::json!({"v": 1, "caps": []})
+        );
+    }
+
+    #[test]
+    fn a_0_2_0_config_with_a_small_event_size_still_loads() {
+        // `repos.backfill_entry_bytes` defaults above this limit; the
+        // cross-check applies only when backfill can run.
+        let body = V02_CONFIG.replace(
+            "max_event_size_bytes = 1048576",
+            "max_event_size_bytes = 65536",
+        );
+        load_body(&body).expect("must load");
+    }
+
+    #[test]
+    fn new_section_defaults_match_the_documented_values() {
+        let r = ReposConfig::default();
+        assert!(r.dids.is_empty());
+        assert!(r.backfill);
+        assert_eq!(r.backfill_concurrency, 4);
+        assert_eq!(r.backfill_entry_bytes, 524_288);
+        assert_eq!(r.max_car_bytes, 268_435_456);
+        assert_eq!(r.fetch_timeout_seconds, 300);
+        assert_eq!(r.max_buffer_events_per_repo, 100_000);
+        assert_eq!(r.backfill_share, 4);
+        assert_eq!(r.desynced_retry_hours, 24);
+        assert!(!r.allow_private_fetch);
+        let s = StateConfig::default();
+        assert_eq!(s.dir, "");
+        assert_eq!(s.flush_interval_ms, 100);
+        let o = OutputConfig::default();
+        assert_eq!(o.max_entries, 500_000);
+        assert_eq!(o.max_unacked_entries, 5_000_000);
+        assert_eq!(o.max_in_flight, 1000);
+        assert!(!o.allow_multiple_clients);
+        let srv = ServerConfig::default();
+        assert_eq!(srv.bind, "127.0.0.1:2480");
+        assert_eq!(srv.token, "");
+        assert!(!srv.allow_insecure_bind);
+        let v = VerifyConfig::default();
+        assert_eq!(v.plc_url, "https://plc.directory");
+        assert_eq!(v.did_cache_ttl_seconds, 3600);
+        assert_eq!(v.did_cache_max_entries, 100_000);
+        assert_eq!(v.resolve_timeout_ms, 5000);
+        assert_eq!(v.resolve_concurrency, 32);
+    }
+
+    #[test]
+    fn websocket_output_loads_without_a_redis_section() {
+        let body = format!(
+            "{}\n[output]\nkind = \"websocket\"\n\n[state]\ndir = \"/tmp/hf-state\"\n",
+            strip_section(MINIMAL_CONFIG, "[redis]")
+        );
+        let cfg = load_body(&body).expect("load");
+        assert!(cfg.redis.is_none());
+        assert!(cfg.redis_output().is_none());
+        assert_eq!(cfg.redis_url_host(), None);
+        assert_eq!(cfg.output.kind, OutputKind::Websocket);
+        assert!(cfg.state_required());
+        assert!(cfg.server_enabled());
+    }
+
+    #[test]
+    fn websocket_output_ignores_a_leftover_redis_section() {
+        // An invalid URL in an unused section is not an error.
+        let body = format!(
+            "{}\n[output]\nkind = \"websocket\"\n\n[state]\ndir = \"/tmp/hf-state\"\n",
+            MINIMAL_CONFIG.replace("redis://localhost:6379", "http://nope")
+        );
+        let cfg = load_body(&body).expect("load");
+        assert!(cfg.redis_output().is_none());
+    }
+
+    #[test]
+    fn state_dir_is_required_for_websocket_output_and_tracked_mode() {
+        let ws = format!("{MINIMAL_CONFIG}\n[output]\nkind = \"websocket\"\n");
+        assert!(validation_message(&ws).contains("state.dir"));
+        let tracked = format!("{MINIMAL_CONFIG}\n[repos]\nmode = \"tracked\"\n");
+        assert!(validation_message(&tracked).contains("state.dir"));
+        // Blank is unset.
+        let blank =
+            format!("{MINIMAL_CONFIG}\n[repos]\nmode = \"tracked\"\n\n[state]\ndir = \"  \"\n");
+        assert!(validation_message(&blank).contains("state.dir"));
+    }
+
+    #[test]
+    fn backfill_entry_bytes_must_be_below_the_event_size_limit_when_backfill_runs() {
+        let base = format!("{MINIMAL_CONFIG}\n[state]\ndir = \"/tmp/hf-state\"\n");
+        let equal =
+            format!("{base}\n[repos]\nmode = \"tracked\"\nbackfill_entry_bytes = 1048576\n");
+        let msg = validation_message(&equal);
+        assert!(msg.contains("repos.backfill_entry_bytes"), "{msg}");
+        assert!(msg.contains("publisher.max_event_size_bytes"), "{msg}");
+        // One byte under the limit is accepted.
+        let under =
+            format!("{base}\n[repos]\nmode = \"tracked\"\nbackfill_entry_bytes = 1048575\n");
+        load_body(&under).expect("just under the limit loads");
+        // Without backfill the two settings are unrelated.
+        let no_backfill = format!(
+            "{base}\n[repos]\nmode = \"tracked\"\nbackfill = false\nbackfill_entry_bytes = 1048576\n"
+        );
+        load_body(&no_backfill).expect("no backfill, no cross-check");
+    }
+
+    #[test]
+    fn tracked_mode_validates_seed_dids_and_all_mode_ignores_them() {
+        let base = format!("{MINIMAL_CONFIG}\n[state]\ndir = \"/tmp/hf-state\"\n");
+        let bad = format!(
+            "{base}\n[repos]\nmode = \"tracked\"\ndids = [\"did:plc:ewvi7nxzyoun6zhxrhs64oiz\", \"not-a-did\"]\n"
+        );
+        assert!(validation_message(&bad).contains("repos.dids[1]"));
+        let good = format!(
+            "{base}\n[repos]\nmode = \"tracked\"\ndids = [\"did:plc:ewvi7nxzyoun6zhxrhs64oiz\"]\n"
+        );
+        let cfg = load_body(&good).expect("load");
+        assert_eq!(cfg.repos.dids.len(), 1);
+        assert_eq!(
+            cfg.capabilities().caps(),
+            vec!["tracked", "backfill"],
+            "tracked mode with backfill stamps both caps"
+        );
+        // In `all` mode the list is not inspected at all.
+        let ignored = format!("{MINIMAL_CONFIG}\n[repos]\ndids = [\"not-a-did\"]\n");
+        load_body(&ignored).expect("dids are ignored in all mode");
+    }
+
+    #[test]
+    fn non_loopback_bind_without_a_token_is_refused() {
+        let open = format!("{MINIMAL_CONFIG}\n[server]\nbind = \"0.0.0.0:2480\"\n");
+        let msg = validation_message(&open);
+        assert!(msg.contains("server.token"), "{msg}");
+        assert!(msg.contains("allow_insecure_bind"), "{msg}");
+        // Each of the three ways out works.
+        load_body(&format!(
+            "{MINIMAL_CONFIG}\n[server]\nbind = \"0.0.0.0:2480\"\ntoken = \"s3cret\"\n"
+        ))
+        .expect("token set");
+        load_body(&format!(
+            "{MINIMAL_CONFIG}\n[server]\nbind = \"0.0.0.0:2480\"\nallow_insecure_bind = true\n"
+        ))
+        .expect("explicitly insecure");
+        load_body(&format!(
+            "{MINIMAL_CONFIG}\n[server]\nbind = \"[::1]:2480\"\n"
+        ))
+        .expect("IPv6 loopback");
+        // A non-address is rejected outright.
+        let msg = validation_message(&format!(
+            "{MINIMAL_CONFIG}\n[server]\nbind = \"localhost\"\n"
+        ));
+        assert!(msg.contains("server.bind"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_bad_values_in_the_new_sections() {
+        for (section, line, needle) in [
+            (
+                "[repos]",
+                "backfill_concurrency = 0",
+                "repos.backfill_concurrency",
+            ),
+            ("[repos]", "backfill_share = 0", "repos.backfill_share"),
+            ("[repos]", "max_car_bytes = 0", "repos.max_car_bytes"),
+            (
+                "[state]",
+                "flush_interval_ms = 0",
+                "state.flush_interval_ms",
+            ),
+            ("[output]", "max_entries = 0", "output.max_entries"),
+            ("[output]", "max_in_flight = 0", "output.max_in_flight"),
+            (
+                "[output]",
+                "max_entries = 10\nmax_unacked_entries = 5",
+                "output.max_unacked_entries",
+            ),
+            ("[verify]", "plc_url = \"plc.directory\"", "verify.plc_url"),
+            (
+                "[verify]",
+                "resolve_concurrency = 0",
+                "verify.resolve_concurrency",
+            ),
+            (
+                "[verify]",
+                "did_cache_max_entries = 0",
+                "verify.did_cache_max_entries",
+            ),
+        ] {
+            let msg = validation_message(&format!("{MINIMAL_CONFIG}\n{section}\n{line}\n"));
+            assert!(msg.contains(needle), "expected {needle} in: {msg}");
+        }
+        // Enum strings and unknown keys are parse errors.
+        for body in [
+            format!("{MINIMAL_CONFIG}\n[repos]\nmode = \"some\"\n"),
+            format!("{MINIMAL_CONFIG}\n[output]\nkind = \"kafka\"\n"),
+            format!("{MINIMAL_CONFIG}\n[verify]\nmode = \"strict\"\n"),
+            format!("{MINIMAL_CONFIG}\n[server]\nport = 1\n"),
+        ] {
+            assert!(matches!(load_body(&body), Err(Error::ConfigLoad { .. })));
+        }
+    }
+
+    #[test]
+    fn verified_cap_is_stamped_only_in_drop_mode() {
+        let warn = load_body(&format!("{MINIMAL_CONFIG}\n[verify]\nmode = \"warn\"\n")).unwrap();
+        assert!(warn.capabilities().caps().is_empty());
+        let drop = load_body(&format!("{MINIMAL_CONFIG}\n[verify]\nmode = \"drop\"\n")).unwrap();
+        assert_eq!(drop.capabilities().caps(), vec!["verified"]);
+    }
+
+    #[test]
+    fn env_var_can_set_a_new_section() {
+        Jail::expect_with(|jail| {
+            let path = write_config(jail, MINIMAL_CONFIG);
+            jail.set_env("HORIZON_FIREHOSE_OUTPUT__KIND", "websocket");
+            jail.set_env("HORIZON_FIREHOSE_STATE__DIR", "/tmp/hf-state");
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.output.kind, OutputKind::Websocket);
+            assert_eq!(cfg.state.dir, "/tmp/hf-state");
+            Ok(())
+        });
+    }
+
     #[test]
     fn example_config_file_loads() {
         // Our shipped config.example.toml must parse and validate.
@@ -852,6 +1540,30 @@ max_stream_len = 500000
             let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
             let cfg = Config::load(&example).expect("example config loads");
             assert_eq!(cfg.config_version, SUPPORTED_CONFIG_VERSION);
+            // The example writes out every key of the 0.3.0 sections
+            // with its default, so copying the file changes nothing.
+            // A default that moves without the example (or the other
+            // way round) fails here.
+            assert_eq!(cfg.repos, ReposConfig::default());
+            assert_eq!(cfg.state, StateConfig::default());
+            assert_eq!(cfg.output, OutputConfig::default());
+            assert_eq!(cfg.server, ServerConfig::default());
+            assert_eq!(cfg.verify, VerifyConfig::default());
+            let text = std::fs::read_to_string(&example).unwrap();
+            for key in [
+                "allow_private_fetch",
+                "did_cache_max_entries",
+                "backfill_entry_bytes",
+                "max_unacked_entries",
+                "allow_insecure_bind",
+                "flush_interval_ms",
+            ] {
+                assert!(
+                    text.lines()
+                        .any(|line| line.trim_start().starts_with(&format!("{key} ="))),
+                    "config.example.toml does not set {key}"
+                );
+            }
             Ok(())
         });
     }

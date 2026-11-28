@@ -4,8 +4,12 @@
 
 A firehose cursor is the sequence number (`seq`) to resume from. In
 horizon-firehose the cursor for a relay is **the last seq that was
-written to Redis, or deliberately skipped**. It is never the last seq
-read from the socket.
+written to the output, or deliberately skipped**. It is never the last
+seq read from the socket.
+
+This page describes cursors as they work with the Redis output. What
+differs with the WebSocket output and with tracked repos is in
+[the last two sections](#cursors-with-the-websocket-output).
 
 That distinction is what prevents gaps. If the process crashes with
 events still in its channels, the saved cursor does not cover them,
@@ -213,3 +217,68 @@ The design favours at-least-once delivery. A crash between an XADD
 and the next cursor save (at most `save_interval_seconds` of drift),
 or a forced exit mid-retry, can re-publish a few events on restart.
 Downstream consumers should treat writes as idempotent.
+
+## Cursors with the WebSocket output
+
+With `output.kind = "websocket"` there is no Redis. Cursors live in the
+state store (`[state] dir`), under the same key strings.
+
+- Each published entry is written to the outbox **in the same
+  transaction** as the cursor that covers it. After a crash the stored
+  cursor is exact for everything published: the replay guard has
+  nothing to drop and nothing is published twice. The cursor can trail
+  only by frames that produced no entry (skips), which replay
+  harmlessly.
+- Those transactions are made durable in groups, every
+  `state.flush_interval_ms`. A crash can lose the last few entries
+  together with their cursor moves, so the relay sends exactly those
+  frames again and they are published again under the same ids. A
+  client is only ever sent entries that are already durable, so it
+  never sees one of the lost ones.
+- Stored cursors only move forward, with one exception: an accepted
+  relay sequence reset (see above) writes the lower cursor durably
+  before the next event is published. Otherwise every restart would go
+  back to the old, higher cursor and repeat the reset window.
+- `on_stale_cursor = "exit"` names a different remedy here. There is no
+  Redis key to delete; stop the process and run
+
+  ```sh
+  horizon-firehose state reset-cursor --relay <relay url>
+  ```
+
+  which deletes that relay's cursor from the state store, so the next
+  start resumes it from the live tip. It refuses to run while the
+  consumer has the store open.
+
+Separate from the relay cursors, the WebSocket output keeps one
+**acknowledged position**: the id of the last outbox entry the client
+confirmed. It decides where a reconnecting client resumes and what
+retention may drop; see
+[event-format.md](event-format.md#websocket-stream).
+
+## Cursors with tracked repos
+
+In tracked mode a live event for a repo that is still being backfilled
+is not published when it arrives. It is stored in the state store, and
+the cursor moves past it. That is only safe if a saved cursor never
+covers an event whose stored copy could still be lost, and two rules
+make it so:
+
+1. The skip that moves the cursor is sent on only after the event's
+   copy has been written to the state store.
+2. Every cursor save, in either output mode, first makes the state
+   store durable and only then writes the cursor: snapshot the
+   cursors, sync the store, write the cursors. If the sync fails,
+   no cursor is written.
+
+A crash between an event's arrival and the next save therefore replays
+that event from the relay. If its stored copy did survive, the replay
+is recognised and not stored twice: a commit by its rev, any other
+event by its relay and seq.
+
+In Redis mode this means cursors are in Redis while the tracked repos
+and their held-back events are in the state store. Keep both. Losing
+the state store loses the tracked list (apart from `repos.dids`) and
+the held-back events; repos that are added again are backfilled afresh,
+which also covers what had been held back. Losing Redis loses the
+cursors, and each relay resumes from its live tip.

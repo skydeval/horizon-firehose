@@ -51,6 +51,9 @@ failover_threshold = 5
 failover_cooldown_seconds = 600
 tls_extra_ca_file = ""
 
+# Required when output.kind = "redis" (the default). With
+# output.kind = "websocket" this section can be removed; if left in, it
+# is ignored with a startup WARN.
 [redis]
 url = "redis://redis:6379"
 stream_key = "firehose:events"
@@ -113,3 +116,106 @@ level = "info"
 # "json"   — structured one-line-per-event for log aggregation.
 # "pretty" — human-readable for local development.
 format = "json"
+
+# ─── 0.3.0 sections ────────────────────────────────────────────────
+# Everything below is optional. Each key is shown with its default, so
+# a file without these sections behaves the same as one with them.
+
+[repos]
+# "all"     — follow every repo on the network.
+# "tracked" — follow only the repos added here or through the admin API
+#             (POST /repos/add). Needs [state] dir.
+mode = "all"
+# DIDs added at startup if they are not tracked yet. Removing a DID from
+# this list does not untrack it; use POST /repos/remove. Ignored, with a
+# startup WARN, when mode = "all".
+dids = []
+# Tracked mode: fetch each repo's existing records when it is added and
+# publish them as "backfill" entries before its live events. With false,
+# an added repo is live at once and nothing is fetched.
+backfill = true
+# Backfills running at the same time. Each holds a whole repo in memory,
+# roughly three times its size (see max_car_bytes).
+backfill_concurrency = 4
+# Target size in bytes of one backfill entry. Must be below
+# publisher.max_event_size_bytes.
+backfill_entry_bytes = 524288
+# A repo larger than this is not backfilled (error "car_too_large").
+max_car_bytes = 268435456         # 256 MiB
+fetch_timeout_seconds = 300
+# Live events held for one repo while it is backfilled. At the limit the
+# repo's backfill starts over.
+max_buffer_events_per_repo = 100000
+# Live items published per backfill entry when both are waiting.
+backfill_share = 4
+# How often an unavailable account (deactivated, taken down, deleted,
+# DID not resolving) is tried again without any event for it arriving.
+desynced_retry_hours = 24
+# Repos, and did:web documents, are fetched from hosts that account
+# DIDs name. By default such a host must be https and must resolve only
+# to public addresses, and environment proxy settings are not used.
+# true lifts all three (redirects are refused either way). Needed for a
+# local test PDS, or when repo fetches must go through an egress proxy;
+# logged with a startup WARN.
+allow_private_fetch = false
+
+[state]
+# Directory of the embedded state store (one file). Required when
+# repos.mode = "tracked" or output.kind = "websocket"; unused otherwise.
+# One process per directory. In a container, mount a volume here.
+dir = ""
+# How often writes are made durable (fsync). Stream clients receive an
+# entry only after it is durable, so this is also the added latency of
+# the WebSocket output.
+flush_interval_ms = 100
+
+[output]
+# "redis"     — XADD to the stream in [redis].
+# "websocket" — serve entries at GET /stream on [server] bind, from a
+#               durable outbox in the state store. No Redis needed.
+kind = "redis"
+# WebSocket output: entries retained in the outbox. Older ones are
+# dropped, except those the client has not acknowledged yet.
+max_entries = 500000
+# WebSocket output: the limit on that exception. Past this, the oldest
+# entries are dropped even if unacknowledged, and the client is sent a
+# "gap". Must be >= max_entries.
+max_unacked_entries = 5000000
+# WebSocket output: entries sent ahead of the client's last ack.
+max_in_flight = 1000
+# WebSocket output: also allow read-only connections (?mode=tail) beside
+# the one acknowledging client.
+allow_multiple_clients = false
+
+[server]
+# The HTTP listener: admin API (/repos, /stats), /health and /stream.
+# It runs only when repos.mode = "tracked" or output.kind = "websocket".
+# Must be ip:port.
+bind = "127.0.0.1:2480"
+# Bearer token for every route except GET /health. Required unless the
+# bind address is loopback. Prefer the environment variable
+# HORIZON_FIREHOSE_SERVER__TOKEN to writing it in this file.
+token = ""
+# Serve a non-loopback bind without a token. Logged with a startup WARN.
+allow_insecure_bind = false
+
+[verify]
+# "off"  — no verification.
+# "warn" — check each commit's signature and its ops against the signed
+#          tree; log and count failures, publish everything anyway.
+# "drop" — the same checks; events that fail are not published.
+# With repos.mode = "all" this resolves the DID of every active account
+# on the network.
+mode = "off"
+# The PLC directory DIDs are resolved against.
+plc_url = "https://plc.directory"
+# A cached DID document older than this is still used, and refreshed in
+# the background. Documents older than 24 hours are fetched again first.
+did_cache_ttl_seconds = 3600
+# DID documents kept in memory. Past this the one used least recently is
+# dropped. One document is roughly 1 to 2 KB.
+did_cache_max_entries = 100000
+# Time allowed for one DID lookup. A lookup is retried once.
+resolve_timeout_ms = 5000
+# Events being verified at the same time.
+resolve_concurrency = 32

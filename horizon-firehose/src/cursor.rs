@@ -21,9 +21,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::RwLock;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::backend::{BackendError, StreamBackend};
+use crate::store::Store;
 
 /// Per-relay cursor state. `seq` is the last successfully XADDed
 /// firehose sequence number; `last_advanced_at` lets the metrics
@@ -152,16 +153,52 @@ impl Cursors {
         Ok(())
     }
 
-    /// Persist every known cursor to Redis. Used both by the periodic
-    /// persister task and once more on shutdown.
+    /// Persist every known cursor through the backend. Used both by
+    /// the periodic persister task and once more on shutdown.
     ///
     /// Errors on individual writes are logged and counted — we do not
     /// abort mid-flush, because a single transient failure shouldn't
     /// suppress the persistence of the other cursors in a multi-relay
     /// deployment.
     pub async fn persist_all<B: StreamBackend>(&self, backend: &B) -> PersistOutcome {
+        self.persist_all_after_flush(backend, None).await
+    }
+
+    /// [`persist_all`](Self::persist_all) in the order that keeps a
+    /// state store and an external cursor store sound together:
+    ///
+    /// 1. snapshot the in-memory cursors;
+    /// 2. make a durable commit in `store` (when one is given);
+    /// 3. write the snapshot through the backend.
+    ///
+    /// Anything the pipeline wrote to the state store for an op is
+    /// committed before that op can move the in-memory cursor. So
+    /// every store write the snapshot covers precedes step 2, and a
+    /// saved cursor never covers state a crash could lose. If step 2
+    /// fails, nothing is written this round: saving the snapshot
+    /// anyway would break exactly that.
+    ///
+    /// Pass `None` when there is no state store, or when the backend
+    /// keeps cursors in the state store itself: its cursor write is
+    /// then the durable commit.
+    pub async fn persist_all_after_flush<B: StreamBackend>(
+        &self,
+        backend: &B,
+        store: Option<&Arc<Store>>,
+    ) -> PersistOutcome {
         let snap = self.snapshot().await;
         let mut outcome = PersistOutcome::default();
+        if let Some(store) = store
+            && let Err(err) = store.run_blocking(|s| s.flush(None).map(|_| ())).await
+        {
+            outcome.failed = snap.len() as u64;
+            warn!(
+                error = %err,
+                cursors = snap.len(),
+                "state store flush failed; not saving cursors this round"
+            );
+            return outcome;
+        }
         for (relay, seq) in snap {
             let key = cursor_key(&relay);
             match backend.set_cursor(&key, seq).await {
@@ -179,6 +216,39 @@ impl Cursors {
             }
         }
         outcome
+    }
+
+    /// The last save of a graceful shutdown:
+    /// [`persist_all_after_flush`](Self::persist_all_after_flush), given
+    /// at most `bound`. Returns `None` if it did not finish in time.
+    ///
+    /// A backend call can hang, neither succeeding nor failing. This
+    /// save runs when everything else has stopped, so nothing else
+    /// would ever interrupt it; without a bound it would hold the
+    /// process until the shutdown budget ran out. If it is cut off,
+    /// the stored cursors are those of the last save that did finish.
+    /// The next start resumes from them and publishes again whatever
+    /// came after: nothing is lost, some events are delivered twice.
+    pub async fn persist_final_after_flush<B: StreamBackend>(
+        &self,
+        backend: &B,
+        store: Option<&Arc<Store>>,
+        bound: Duration,
+    ) -> Option<PersistOutcome> {
+        match tokio::time::timeout(bound, self.persist_all_after_flush(backend, store)).await {
+            Ok(outcome) => Some(outcome),
+            Err(_elapsed) => {
+                error!(
+                    target: "horizon_firehose::metrics",
+                    event_type = "final_cursor_save_timed_out",
+                    bound_secs = bound.as_secs_f64(),
+                    "the final cursor save did not finish in time and was abandoned; \
+                     the next start resumes from the last cursor that was saved and \
+                     publishes the events after it again"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -213,6 +283,8 @@ pub struct PersisterStats {
 
 impl PersisterHandle {
     /// Signal shutdown, await the task, return its cumulative stats.
+    /// A save that is under way is given up, not waited for: the
+    /// caller's final save comes after this and covers it.
     pub async fn shutdown(self) -> PersisterStats {
         let _ = self.shutdown_tx.send(true);
         self.task.await.unwrap_or_default()
@@ -230,6 +302,17 @@ pub fn spawn_persister<B: StreamBackend>(
     backend: Arc<B>,
     interval: Duration,
 ) -> PersisterHandle {
+    spawn_persister_after_flush(cursors, backend, None, interval)
+}
+
+/// [`spawn_persister`] that makes a durable commit in `store` before
+/// every save; see [`Cursors::persist_all_after_flush`].
+pub fn spawn_persister_after_flush<B: StreamBackend>(
+    cursors: Cursors,
+    backend: Arc<B>,
+    store: Option<Arc<Store>>,
+    interval: Duration,
+) -> PersisterHandle {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let task = crate::spawn_instrumented("cursor_persister", async move {
         let mut stats = PersisterStats::default();
@@ -242,7 +325,17 @@ pub fn spawn_persister<B: StreamBackend>(
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = ticker.tick() => {
-                    let outcome = cursors.persist_all(backend.as_ref()).await;
+                    // The save is raced against the stop signal: a
+                    // backend call that hangs must not keep this task,
+                    // and whoever waits for it at shutdown, from
+                    // stopping. An abandoned save is no loss; the
+                    // final save at shutdown comes after it.
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        outcome = cursors
+                            .persist_all_after_flush(backend.as_ref(), store.as_ref()) => outcome,
+                    };
                     stats.ticks += 1;
                     stats.writes_successful += outcome.written;
                     stats.writes_failed += outcome.failed;
@@ -397,6 +490,204 @@ mod tests {
         let stats = handle.shutdown().await;
         assert!(stats.ticks >= 2, "expected ≥2 ticks, got {}", stats.ticks);
         // The cursor should be in Redis.
+        assert_eq!(b.get_cursor(&cursor_key(R_A)).await.unwrap(), Some(42));
+    }
+
+    // ─── A cursor write that hangs ────────────────────────────────────
+
+    /// Wait until the fake reports a hung `set_cursor`.
+    async fn wait_for_hung_save(b: &InMemoryBackend) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !b.hung_ops().await.contains(&"set_cursor") {
+            assert!(
+                Instant::now() < deadline,
+                "a cursor write must be in flight"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_save_gives_up_at_its_bound_when_a_cursor_write_hangs() {
+        let b = InMemoryBackend::new();
+        let c = Cursors::new();
+        c.advance(R_A, 100).await;
+        assert_eq!(c.persist_all(&b).await.written, 1);
+        c.advance(R_A, 200).await;
+
+        b.set_fail_mode(FailMode::Hang).await;
+        let bound = Duration::from_millis(200);
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            c.persist_final_after_flush(&b, None, bound),
+        )
+        .await
+        .expect("the final save must end at its bound");
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_none(),
+            "a save that was cut off reports no outcome"
+        );
+        assert!(elapsed >= bound, "gave up early, after {elapsed:?}");
+        assert_eq!(b.hung_ops().await, vec!["set_cursor"]);
+        // What is stored is the last save that finished. A restart
+        // resumes from 100 and publishes 101..=200 again.
+        assert_eq!(b.kv_snapshot().await.get(&cursor_key(R_A)).unwrap(), b"100");
+    }
+
+    #[tokio::test]
+    async fn the_final_save_reports_its_outcome_when_the_backend_answers() {
+        let b = InMemoryBackend::new();
+        let c = Cursors::new();
+        c.advance(R_A, 111).await;
+        c.advance(R_B, 222).await;
+        b.set_fail_mode(FailMode::FailNext(1)).await;
+        let outcome = c
+            .persist_final_after_flush(&b, None, Duration::from_secs(5))
+            .await
+            .expect("a save that finishes reports its outcome");
+        assert_eq!((outcome.written, outcome.failed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_persister_stops_while_one_of_its_saves_is_hung() {
+        let b = Arc::new(InMemoryBackend::new());
+        let c = Cursors::new();
+        c.advance(R_A, 42).await;
+        b.set_fail_mode(FailMode::Hang).await;
+
+        let handle = spawn_persister(c.clone(), b.clone(), Duration::from_millis(10));
+        wait_for_hung_save(&b).await;
+        let stats = tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+            .await
+            .expect("a hung save must not keep the persister from stopping");
+        assert_eq!(stats.ticks, 0, "the abandoned save is not counted as done");
+        assert!(b.kv_snapshot().await.is_empty());
+    }
+
+    // ─── 0.3.0: persister order with a state store ────────────────────
+
+    fn open_store(dir: &tempfile::TempDir) -> Arc<Store> {
+        Arc::new(Store::open(dir.path()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn persist_flushes_the_state_store_before_it_writes_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let b = InMemoryBackend::new();
+        let c = Cursors::new();
+        c.advance(R_A, 111).await;
+        // A pending non-durable write, as a gate buffer append would be.
+        store.append("commit", b"{}", Some(111), None).unwrap();
+        assert_eq!(store.durable_id(), 0);
+
+        let out = c.persist_all_after_flush(&b, Some(&store)).await;
+        assert_eq!((out.written, out.failed), (1, 0));
+        assert_eq!(store.durable_id(), 1, "the pending write was made durable");
+        assert_eq!(b.get_cursor(&cursor_key(R_A)).await.unwrap(), Some(111));
+    }
+
+    #[tokio::test]
+    async fn persist_writes_no_cursor_when_the_flush_fails() {
+        // The crash this guards against: cursor saved, store write it
+        // covers lost. If the flush did not happen, the cursor must
+        // not be saved.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let b = InMemoryBackend::new();
+        let c = Cursors::new();
+        c.advance(R_A, 111).await;
+        c.advance(R_B, 222).await;
+        store.append("commit", b"{}", Some(111), None).unwrap();
+
+        store.fail_next_flush();
+        let out = c.persist_all_after_flush(&b, Some(&store)).await;
+        assert_eq!((out.written, out.failed), (0, 2));
+        assert!(
+            b.kv_snapshot().await.is_empty(),
+            "no cursor may be written after a failed flush"
+        );
+        assert_eq!(store.durable_id(), 0);
+
+        // The next round succeeds and saves both.
+        let out = c.persist_all_after_flush(&b, Some(&store)).await;
+        assert_eq!((out.written, out.failed), (2, 0));
+        assert_eq!(store.durable_id(), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_saves_the_snapshot_taken_before_the_flush() {
+        // An op processed while the flush is running may have store
+        // writes the flush does not cover. Its cursor move must not be
+        // saved this round: the saved value is the pre-flush snapshot.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let b = InMemoryBackend::new();
+        let c = Cursors::new();
+        c.advance(R_A, 100).await;
+
+        let (flush_started_tx, flush_started_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        store.set_on_flush(move || {
+            let _ = flush_started_tx.send(());
+            // Hold the flush until the test has moved the cursor.
+            let _ = resume_rx.lock().unwrap().recv();
+        });
+
+        let persist = {
+            let (c, b, store) = (c.clone(), b.clone(), store.clone());
+            tokio::spawn(async move { c.persist_all_after_flush(&b, Some(&store)).await })
+        };
+        tokio::task::spawn_blocking(move || flush_started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // The flush is in progress; the snapshot was already taken.
+        c.advance(R_A, 200).await;
+        resume_tx.send(()).unwrap();
+
+        let out = persist.await.unwrap();
+        assert_eq!((out.written, out.failed), (1, 0));
+        assert_eq!(
+            b.get_cursor(&cursor_key(R_A)).await.unwrap(),
+            Some(100),
+            "the value saved must be the snapshot from before the flush"
+        );
+        assert_eq!(c.get(R_A).await, Some(200));
+    }
+
+    #[tokio::test]
+    async fn persister_with_a_store_flushes_on_every_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir);
+        let b = Arc::new(InMemoryBackend::new());
+        let c = Cursors::new();
+        c.advance(R_A, 42).await;
+        store.append("commit", b"{}", Some(42), None).unwrap();
+
+        let handle = spawn_persister_after_flush(
+            c.clone(),
+            b.clone(),
+            Some(store.clone()),
+            Duration::from_millis(20),
+        );
+        let mut durable = store.subscribe_durable();
+        tokio::time::timeout(Duration::from_secs(5), durable.wait_for(|d| *d == 1))
+            .await
+            .expect("the persister must flush the store")
+            .unwrap();
+        // The cursor write follows the flush. Stopping the persister
+        // gives up a save that is still under way, so wait for the
+        // write before stopping.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.kv_snapshot().await.is_empty() {
+            assert!(Instant::now() < deadline, "the cursor must be saved");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stats = handle.shutdown().await;
+        assert!(stats.ticks >= 1);
         assert_eq!(b.get_cursor(&cursor_key(R_A)).await.unwrap(), Some(42));
     }
 }

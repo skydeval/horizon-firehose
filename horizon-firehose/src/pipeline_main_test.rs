@@ -115,6 +115,7 @@ fn test_publisher_opts() -> PublisherOptions {
         relay_reset_after: Duration::from_secs(600),
         on_stale_cursor: crate::config::StaleCursorPolicy::LiveTip,
         policy_exit: None,
+        cursor_store: publisher::CursorStore::Redis,
     }
 }
 
@@ -155,9 +156,11 @@ async fn end_to_end_pipeline_delivers_event_to_backend() {
         Metrics::new(),
         ws_control,
         decoder::DecoderPolicies {
+            attach_proofs: false,
             on_stale_cursor: crate::config::StaleCursorPolicy::LiveTip,
             on_protocol_error: crate::config::ProtocolErrorPolicy::ReconnectFromLiveTip,
             publish_sync: false,
+            forward_sync: false,
             publish_resume: false,
         },
         shutdown_tx.clone(),
@@ -167,6 +170,7 @@ async fn end_to_end_pipeline_delivers_event_to_backend() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         event_rx,
         filtered_tx,
@@ -244,9 +248,11 @@ async fn shutdown_cascade_finalises_cursor_within_budget() {
         Metrics::new(),
         ws_control,
         decoder::DecoderPolicies {
+            attach_proofs: false,
             on_stale_cursor: crate::config::StaleCursorPolicy::LiveTip,
             on_protocol_error: crate::config::ProtocolErrorPolicy::ReconnectFromLiveTip,
             publish_sync: false,
+            forward_sync: false,
             publish_resume: false,
         },
         shutdown_tx.clone(),
@@ -256,6 +262,7 @@ async fn shutdown_cascade_finalises_cursor_within_budget() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         event_rx,
         filtered_tx,
@@ -372,6 +379,7 @@ async fn pipeline_initializes_even_when_backend_is_failing_then_shuts_down() {
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         event_rx,
         filtered_tx,
@@ -587,6 +595,18 @@ async fn periodic_metrics_emits_with_expected_fields() {
             "periodic_metrics missing required field `{required}`; got fields: {:?}",
             first.fields
         );
+    }
+
+    // With no optional feature on, the event has none of their fields:
+    // it is the event 0.2.0 emitted.
+    for periodic_event in &periodic {
+        for absent in ["repos", "backfill", "verify", "outbox", "did_cache_entries"] {
+            assert!(
+                periodic_event.field(absent).is_none(),
+                "`{absent}` must be absent when its feature is off; got fields: {:?}",
+                periodic_event.fields
+            );
+        }
     }
 
     // `cursor_ages_seconds` is a JSON object keyed by relay URL with
@@ -1039,12 +1059,12 @@ fn cfg_with_tls(tls: &str) -> crate::config::Config {
             failover_cooldown_seconds: 600,
             tls_extra_ca_file: tls.into(),
         },
-        redis: RedisConfig {
+        redis: Some(RedisConfig {
             url: "redis://localhost:6379".into(),
             stream_key: "firehose:events".into(),
             max_stream_len: 500_000,
             cleanup_unknown_cursors: false,
-        },
+        }),
         filter: FilterConfig {
             record_types: vec![],
             forward_opless_commits: false,
@@ -1065,6 +1085,11 @@ fn cfg_with_tls(tls: &str) -> crate::config::Config {
             level: "info".into(),
             format: LogFormat::Json,
         },
+        repos: Default::default(),
+        state: Default::default(),
+        output: Default::default(),
+        server: Default::default(),
+        verify: Default::default(),
     }
 }
 
@@ -1205,12 +1230,12 @@ async fn startup_metrics_only_emits_allowlisted_fields_no_credentials() {
             failover_cooldown_seconds: 600,
             tls_extra_ca_file: String::new(),
         },
-        redis: RedisConfig {
+        redis: Some(RedisConfig {
             url: "redis://SUPER_SECRET_USER:SUPER_SECRET_PASS@redis.internal:6379/0".into(),
             stream_key: "firehose:events".into(),
             max_stream_len: 500_000,
             cleanup_unknown_cursors: false,
-        },
+        }),
         filter: FilterConfig {
             record_types: vec![],
             forward_opless_commits: false,
@@ -1231,9 +1256,34 @@ async fn startup_metrics_only_emits_allowlisted_fields_no_credentials() {
             level: "info".into(),
             format: crate::config::LogFormat::Json,
         },
+        repos: Default::default(),
+        state: Default::default(),
+        output: Default::default(),
+        server: Default::default(),
+        verify: Default::default(),
     };
 
-    crate::emit_startup_metrics(&cfg, std::path::Path::new("/tmp/test.toml"), false);
+    crate::emit_startup_metrics(&cfg, std::path::Path::new("/tmp/test.toml"), false, None);
+
+    // A second configuration: tracked repos, WebSocket output,
+    // verification, and a server token that must not be logged.
+    let mut tracked_cfg = cfg.clone();
+    tracked_cfg.redis = None;
+    tracked_cfg.repos.mode = crate::config::ReposMode::Tracked;
+    tracked_cfg.output.kind = crate::config::OutputKind::Websocket;
+    tracked_cfg.verify.mode = crate::config::VerifyMode::Drop;
+    tracked_cfg.state.dir = "/var/lib/horizon-firehose".into();
+    tracked_cfg.server.bind = "0.0.0.0:2480".into();
+    tracked_cfg.server.token = "SUPER_SECRET_TOKEN".into();
+    tracked_cfg
+        .validate()
+        .expect("the second configuration is valid");
+    crate::emit_startup_metrics(
+        &tracked_cfg,
+        std::path::Path::new("/tmp/test.toml"),
+        false,
+        Some(1234),
+    );
 
     let records = captured.records.lock().unwrap().clone();
     let startup: Vec<_> = records
@@ -1242,8 +1292,67 @@ async fn startup_metrics_only_emits_allowlisted_fields_no_credentials() {
         .collect();
     assert_eq!(
         startup.len(),
-        1,
-        "exactly one startup_metrics event expected"
+        2,
+        "one startup_metrics event per configuration expected"
+    );
+    let payload_of = |record: &capture::Record| -> serde_json::Value {
+        serde_json::from_str(record.field("payload").expect("payload field"))
+            .expect("the payload is JSON")
+    };
+    // The default configuration: the 0.3.0 fields say what is off.
+    let default_payload = payload_of(startup[0]);
+    assert_eq!(default_payload["output_kind"], "redis");
+    assert_eq!(default_payload["repos_mode"], "all");
+    assert_eq!(default_payload["verify_mode"], "off");
+    assert_eq!(default_payload["server_bind"], serde_json::Value::Null);
+    assert_eq!(default_payload["tracked_repos"], serde_json::Value::Null);
+    assert_eq!(default_payload["max_stream_len"], 500_000);
+    // The second one: what is on, and null for the Redis it lacks.
+    let tracked_payload = payload_of(startup[1]);
+    assert_eq!(tracked_payload["output_kind"], "websocket");
+    assert_eq!(tracked_payload["repos_mode"], "tracked");
+    assert_eq!(tracked_payload["verify_mode"], "drop");
+    assert_eq!(tracked_payload["server_bind"], "0.0.0.0:2480");
+    assert_eq!(tracked_payload["tracked_repos"], 1234);
+    assert_eq!(tracked_payload["redis_url_host"], serde_json::Value::Null);
+    assert_eq!(tracked_payload["max_stream_len"], serde_json::Value::Null);
+    assert_eq!(
+        tracked_payload["cap"]["caps"],
+        serde_json::json!(["tracked", "backfill", "verified"])
+    );
+    for (name, value) in &startup[1].fields {
+        assert!(
+            !value.contains("SUPER_SECRET_TOKEN"),
+            "field `{name}` leaked the server token: {value}"
+        );
+    }
+    // The payload has exactly the allowlisted keys.
+    let mut keys: Vec<&str> = tracked_payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "cap",
+            "config_version",
+            "consumer_version",
+            "filter_nsid_count",
+            "max_stream_len",
+            "output_kind",
+            "redis_url_host",
+            "relay_fallbacks",
+            "relay_primary",
+            "repos_mode",
+            "server_bind",
+            "tls_custom_ca_loaded",
+            "tracked_repos",
+            "type",
+            "verify_mode",
+        ]
     );
 
     // Every emitted field value must not contain the secret. The
@@ -1393,9 +1502,11 @@ async fn run_stream_frames(
         Metrics::new(),
         ws_control,
         decoder::DecoderPolicies {
+            attach_proofs: false,
             on_stale_cursor: crate::config::StaleCursorPolicy::LiveTip,
             on_protocol_error: crate::config::ProtocolErrorPolicy::ReconnectFromLiveTip,
             publish_sync,
+            forward_sync: false,
             publish_resume,
         },
         shutdown_tx.clone(),
@@ -1405,6 +1516,7 @@ async fn run_stream_frames(
         RouterOptions {
             record_types: vec![],
             forward_opless_commits: false,
+            tracked: None,
         },
         event_rx,
         filtered_tx,
@@ -1560,4 +1672,1040 @@ async fn outdated_cursor_without_publish_resume_adds_no_entry() {
     };
     let types: Vec<_> = entries.iter().map(|(t, _, _)| t.as_str()).collect();
     assert_eq!(types, vec!["commit"]);
+}
+
+// ─── Tracked mode, end to end ─────────────────────────────────────
+
+struct TrackedRun {
+    /// `(type, data, seq)` per stream entry.
+    entries: Vec<(String, serde_json::Value, Option<String>)>,
+    cursor: Option<u64>,
+    router: router::RouterStats,
+    gate: crate::gate::GateStats,
+}
+
+/// A mock relay sends `#sync` for a tracked DID (seq 42), an untracked
+/// DID (43) and the tracked DID again (44) through the real ws_reader →
+/// decoder → router → repo gate → publisher, wired as `main` wires
+/// tracked mode. Needs no fixtures: the frames are hand-encoded.
+async fn run_tracked_syncs(publish_sync: bool) -> TrackedRun {
+    const TRACKED: &str = "did:plc:tracked";
+    const OTHER: &str = "did:plc:other";
+    let frames = vec![
+        decoder::sync_frame_for_tests(TRACKED, Some("3ksync1"), 42),
+        decoder::sync_frame_for_tests(OTHER, Some("3ksync2"), 43),
+        decoder::sync_frame_for_tests(TRACKED, Some("3ksync3"), 44),
+    ];
+    let (base, server_task) = start_mock_ws(frames).await;
+    let url = format!("{base}/xrpc/com.atproto.sync.subscribeRepos");
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::Store::open(state_dir.path()).unwrap());
+    let mut repos = crate::repos::Repos::load(store, false).unwrap();
+    repos.add(vec![TRACKED.to_string()]).await.unwrap();
+    let tracked = repos.tracked_set();
+
+    let backend = Arc::new(InMemoryBackend::new());
+    let cursors = Cursors::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (event_tx, event_rx) = mpsc::channel::<PublishOp>(128);
+    let (filtered_tx, filtered_rx) = mpsc::channel::<PublishOp>(128);
+    let (gated_tx, gated_rx) = mpsc::channel::<PublishOp>(128);
+    let (_commands_tx, commands_rx) = crate::repos::command_channel();
+
+    let ws_reader = ws_reader::spawn_with_cursors(
+        relay_cfg(url.clone()),
+        WsReaderOptions::default(),
+        cursors.clone(),
+        shutdown_rx.clone(),
+        Metrics::new(),
+    );
+    let ws_control = ws_reader.control();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel::<decoder::PolicyExit>();
+    let publisher_cfg = crate::config::PublisherConfig {
+        publish_sync,
+        ..Default::default()
+    };
+    let decoder_h = decoder::spawn(
+        ws_reader,
+        event_tx,
+        Metrics::new(),
+        ws_control,
+        decoder::DecoderPolicies::from_cursor_config(&Default::default())
+            .with_stream_options(&publisher_cfg)
+            .with_tracked_mode(true),
+        shutdown_tx.clone(),
+        exit_tx,
+    );
+    let router_h = router::spawn(
+        RouterOptions {
+            record_types: vec![],
+            forward_opless_commits: false,
+            tracked: Some(tracked),
+        },
+        event_rx,
+        filtered_tx,
+    );
+    let gate_h = crate::gate::spawn(
+        repos,
+        crate::gate::GateOptions { publish_sync },
+        filtered_rx,
+        commands_rx,
+        gated_tx,
+    );
+    let cap = crate::event::Capabilities {
+        sync: publish_sync,
+        tracked: true,
+        ..Default::default()
+    };
+    let publisher_h = publisher::spawn(
+        backend.clone(),
+        cursors.clone(),
+        PublisherOptions {
+            cap_field: cap.field_bytes(),
+            ..test_publisher_opts()
+        },
+        gated_rx,
+        Metrics::new(),
+    );
+
+    // Every frame, published or not, must move the cursor to 44.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while cursors.get(&url).await != Some(44) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cursor = cursors.get(&url).await;
+
+    let entries = backend
+        .stream_entries("firehose:events")
+        .await
+        .into_iter()
+        .map(|(_, _, fields)| {
+            let get = |k: &str| {
+                fields
+                    .iter()
+                    .find(|(f, _)| f == k)
+                    .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+            };
+            (
+                get("type").unwrap(),
+                serde_json::from_str(&get("data").unwrap()).unwrap(),
+                get("seq"),
+            )
+        })
+        .collect();
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), decoder_h.join()).await;
+    let router = tokio::time::timeout(Duration::from_secs(5), router_h.shutdown())
+        .await
+        .expect("router must stop");
+    let gate = tokio::time::timeout(Duration::from_secs(5), gate_h.join())
+        .await
+        .expect("gate must stop once the router has");
+    let _ = tokio::time::timeout(Duration::from_secs(5), publisher_h.join()).await;
+    server_task.abort();
+    TrackedRun {
+        entries,
+        cursor,
+        router,
+        gate,
+    }
+}
+
+/// Tracked mode with `publish_sync` off: the decoder still forwards
+/// every `#sync` as an event (the gate must see it), the router drops
+/// the untracked one, the gate turns the tracked ones back into skips,
+/// and the stream is left exactly as without tracked mode: no `sync`
+/// entry, cursor past every frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn tracked_mode_shows_syncs_to_the_gate_without_publishing_them() {
+    let run = run_tracked_syncs(false).await;
+    assert!(
+        run.entries.is_empty(),
+        "no sync entry without publish_sync: {:?}",
+        run.entries
+    );
+    assert_eq!(run.cursor, Some(44));
+    assert_eq!(
+        run.router.untracked_dropped, 1,
+        "the untracked sync reached the router as an event and stopped there"
+    );
+    assert_eq!(
+        run.gate.sync_skipped, 2,
+        "both tracked syncs reached the gate as events"
+    );
+    assert_eq!(run.gate.items_in, 3);
+    assert_eq!(run.gate.forwarded, 0);
+}
+
+/// Tracked mode with `publish_sync` on: only the tracked repo's syncs
+/// are published, and the untracked one still moves the cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn tracked_mode_publishes_only_the_tracked_repos_syncs() {
+    let run = run_tracked_syncs(true).await;
+    let summary: Vec<(&str, &str, Option<&str>)> = run
+        .entries
+        .iter()
+        .map(|(t, data, seq)| (t.as_str(), data["did"].as_str().unwrap(), seq.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("sync", "did:plc:tracked", Some("42")),
+            ("sync", "did:plc:tracked", Some("44")),
+        ]
+    );
+    for (_, data, _) in &run.entries {
+        assert_eq!(
+            data["_cap"],
+            serde_json::json!({"v": 1, "caps": ["sync", "tracked"]})
+        );
+    }
+    assert_eq!(run.cursor, Some(44));
+    assert_eq!(run.router.untracked_dropped, 1);
+    assert_eq!(run.gate.sync_skipped, 0);
+    assert_eq!(run.gate.forwarded, 2);
+}
+
+// ─── Shutdown while the publisher cannot write ────────────────────
+
+/// A backend whose stream is not writable while `stream_down` is set:
+/// every `xadd` fails, as with a Redis that refuses writes. Cursor
+/// keys can still be written, so the final save is observable.
+struct StreamDownBackend {
+    inner: InMemoryBackend,
+    stream_down: std::sync::atomic::AtomicBool,
+    xadd_attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamBackend for StreamDownBackend {
+    async fn xadd(
+        &self,
+        stream_key: &str,
+        max_len: u64,
+        event_type: &str,
+        data: &[u8],
+        seq: Option<u64>,
+        cursor: Option<(&str, u64)>,
+    ) -> Result<String, crate::backend::BackendError> {
+        use std::sync::atomic::Ordering;
+        self.xadd_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.stream_down.load(Ordering::SeqCst) {
+            return Err(crate::backend::BackendError::Injected(
+                "the stream is not writable".into(),
+            ));
+        }
+        self.inner
+            .xadd(stream_key, max_len, event_type, data, seq, cursor)
+            .await
+    }
+
+    async fn rebase_cursor(
+        &self,
+        relay: &str,
+        seq: u64,
+    ) -> Result<(), crate::backend::BackendError> {
+        self.inner.rebase_cursor(relay, seq).await
+    }
+
+    async fn set_cursor(&self, key: &str, seq: u64) -> Result<(), crate::backend::BackendError> {
+        self.inner.set_cursor(key, seq).await
+    }
+
+    async fn get_cursor(&self, key: &str) -> Result<Option<u64>, crate::backend::BackendError> {
+        self.inner.get_cursor(key).await
+    }
+
+    async fn xlen(&self, stream_key: &str) -> Result<u64, crate::backend::BackendError> {
+        self.inner.xlen(stream_key).await
+    }
+
+    async fn oldest_event_timestamp(
+        &self,
+        stream_key: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, crate::backend::BackendError> {
+        self.inner.oldest_event_timestamp(stream_key).await
+    }
+}
+
+/// The whole shutdown, as `main` runs it, at the moment that used to
+/// hang it: the publisher cannot write, and the repo gate is waiting
+/// for the publisher to confirm a flush.
+///
+/// `main`'s cascade joins the gate before it starts the publisher's 20
+/// s budget. A gate that waited for the publisher would never exit,
+/// the publisher would never be forced out, and the 30 s overall
+/// budget would run out with no final cursor save and no clean
+/// marker. The cascade is not changed. The gate gives up its wait when
+/// the shutdown signal is set, so:
+///
+/// - the cascade completes inside the 30 s budget;
+/// - the publisher still gets its own full budget to drain (it is
+///   forced out after about 20 s, not earlier and not much later, so
+///   everything before it took next to nothing);
+/// - the final cursor save runs, with the cursor where the last
+///   confirmed write left it;
+/// - the state store is closed with its clean-shutdown marker;
+/// - the abandoned activation left the repo `backfilling` with its
+///   held-back event, for the next start.
+///
+/// Real time, with `main`'s real budgets: this test takes about 20 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_with_an_unwritable_backend_and_the_gate_at_a_barrier_ends_cleanly_in_budget() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::repos::{RepoCommand, RepoRow, RepoState};
+    use crate::store::Store;
+
+    const TRACKED: &str = "did:plc:tracked";
+    const REV: &str = "3ksync1";
+    let frames = vec![decoder::sync_frame_for_tests(TRACKED, Some(REV), 42)];
+    let (base, server_task) = start_mock_ws(frames).await;
+    let url = format!("{base}/xrpc/com.atproto.sync.subscribeRepos");
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(state_dir.path()).unwrap());
+    let mut repos = crate::repos::Repos::load(store.clone(), true).unwrap();
+    repos.add(vec![TRACKED.to_string()]).await.unwrap();
+    let tracked = repos.tracked_set();
+
+    let backend = Arc::new(StreamDownBackend {
+        inner: InMemoryBackend::new(),
+        stream_down: AtomicBool::new(false),
+        xadd_attempts: AtomicUsize::new(0),
+    });
+    let cursors = Cursors::new();
+    let metrics = Metrics::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (event_tx, event_rx) = mpsc::channel::<PublishOp>(128);
+    let (filtered_tx, filtered_rx) = mpsc::channel::<PublishOp>(128);
+    let (gated_tx, gated_rx) = mpsc::channel::<PublishOp>(128);
+    let (commands_tx, commands_rx) = crate::repos::command_channel();
+    let (jobs_tx, mut jobs_rx) = mpsc::channel::<crate::gate::Job>(1);
+    let (decoder_to_router, router_to_publisher) = (event_tx.downgrade(), filtered_tx.downgrade());
+
+    let ws_reader = ws_reader::spawn_with_cursors(
+        relay_cfg(url.clone()),
+        WsReaderOptions::default(),
+        cursors.clone(),
+        shutdown_rx.clone(),
+        metrics.clone(),
+    );
+    let gauges = crate::metrics::ChannelGauges {
+        ws_to_decoder: ws_reader.frames_weak(),
+        decoder_to_router,
+        router_to_publisher,
+    };
+    let ws_state = ws_reader.state_reader();
+    let ws_control = ws_reader.control();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel::<decoder::PolicyExit>();
+    // `publish_sync`, so the held-back sync is flushed to the
+    // publisher at activation instead of being dropped.
+    let publisher_cfg = crate::config::PublisherConfig {
+        publish_sync: true,
+        ..Default::default()
+    };
+    let decoder_h = decoder::spawn(
+        ws_reader,
+        event_tx,
+        metrics.clone(),
+        ws_control,
+        decoder::DecoderPolicies::from_cursor_config(&Default::default())
+            .with_stream_options(&publisher_cfg)
+            .with_tracked_mode(true),
+        shutdown_tx.clone(),
+        exit_tx,
+    );
+    let router_h = router::spawn(
+        RouterOptions {
+            record_types: vec![],
+            forward_opless_commits: false,
+            tracked: Some(tracked),
+        },
+        event_rx,
+        filtered_tx,
+    );
+    // The gate as `main` spawns it, with the process-wide signal.
+    let gate_h = crate::gate::spawn_full(
+        repos,
+        crate::gate::GateOptions { publish_sync: true },
+        Some(crate::gate::BackfillWiring::from_config(
+            &crate::config::ReposConfig {
+                backfill_concurrency: 1,
+                ..Default::default()
+            },
+            jobs_tx,
+            shutdown_rx.clone(),
+        )),
+        Some(shutdown_rx.clone()),
+        filtered_rx,
+        commands_rx,
+        gated_tx,
+    );
+    let publisher_h = publisher::spawn(
+        backend.clone(),
+        cursors.clone(),
+        test_publisher_opts(),
+        gated_rx,
+        metrics.clone(),
+    );
+    let persister_h = crate::cursor::spawn_persister_after_flush(
+        cursors.clone(),
+        backend.clone(),
+        Some(store.clone()),
+        Duration::from_secs(3600),
+    );
+    let emitter_h = crate::metrics::spawn_emitter(
+        metrics.clone(),
+        gauges,
+        cursors.clone(),
+        ws_state,
+        backend.clone(),
+        "firehose:events".to_string(),
+        std::time::Instant::now(),
+        Duration::from_secs(3600),
+        shutdown_rx.clone(),
+    );
+    let services = crate::StateServices {
+        store: Some(store.clone()),
+        flusher: Some(
+            crate::store::spawn_flusher(store.clone(), Duration::from_millis(20), None).unwrap(),
+        ),
+        hub: None,
+        ack_saver: None,
+        server: None,
+        server_stop_tx: watch::channel(false).0,
+        flush_before_cursor_save: Some(store.clone()),
+    };
+
+    // The repo is dispatched; this test is its worker. The sync from
+    // the relay is held back and the cursor moves past it.
+    let job = tokio::time::timeout(Duration::from_secs(5), jobs_rx.recv())
+        .await
+        .expect("the tracked repo must be dispatched")
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while cursors.get(&url).await != Some(42) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held-back sync must move the cursor to 42"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.gate_len().unwrap(), 1);
+
+    // The backend stops taking stream writes. The worker reports its
+    // snapshot: the gate flushes the held-back sync and waits at the
+    // barrier, behind a publisher that is retrying the write.
+    backend.stream_down.store(true, Ordering::SeqCst);
+    commands_tx
+        .send(RepoCommand::BackfillDone {
+            did: TRACKED.to_string(),
+            generation: job.generation,
+            rev: REV.to_string(),
+            commit: "bafysnapshot".to_string(),
+        })
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while backend.xadd_attempts.load(Ordering::SeqCst) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the publisher must be retrying the flushed event"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stored = |store: &Store| {
+        RepoRow::decode(TRACKED, &store.repos_get(TRACKED).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(
+        stored(&store).state,
+        RepoState::Backfilling,
+        "no activation without the publisher's confirmation"
+    );
+
+    // Shutdown, exactly as `run_pipeline` does it.
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(true);
+    let result = tokio::time::timeout(
+        crate::SHUTDOWN_BUDGET,
+        crate::shutdown_cascade(
+            decoder_h,
+            router_h,
+            None,
+            Some(gate_h),
+            None,
+            publisher_h,
+            persister_h,
+            emitter_h,
+            cursors.clone(),
+            backend.clone(),
+            services,
+        ),
+    )
+    .await
+    .expect("the shutdown must complete inside the overall budget");
+    let elapsed = started.elapsed();
+
+    // The publisher was stuck for its whole budget and was then forced
+    // out; nothing before it (decoder, router, gate) held the cascade.
+    assert!(
+        elapsed >= crate::PUBLISHER_JOIN_BUDGET - Duration::from_millis(200),
+        "the publisher kept its full drain budget, shutdown took {elapsed:?}"
+    );
+    assert!(
+        elapsed < crate::PUBLISHER_JOIN_BUDGET + Duration::from_secs(4),
+        "the gate must not have held the cascade, shutdown took {elapsed:?}"
+    );
+    assert!(elapsed < crate::SHUTDOWN_BUDGET);
+    let publisher_stats = result
+        .publisher
+        .expect("the publisher was forced out, not failed");
+    assert_eq!(publisher_stats.flushed_published, 0);
+    assert_eq!(publisher_stats.barriers_answered, 0);
+
+    // The final cursor save ran: the cursor is saved where the last
+    // confirmed op left it, and nothing reached the stream.
+    assert_eq!(result.final_cursors, vec![(url.clone(), 42)]);
+    assert_eq!(
+        backend.inner.get_cursor(&cursor_key(&url)).await.unwrap(),
+        Some(42),
+        "the final cursor save must have run"
+    );
+    assert_eq!(backend.inner.xlen("firehose:events").await.unwrap(), 0);
+
+    // The store was closed cleanly, with the repo as the abandoned
+    // activation left it.
+    drop(commands_tx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&store) > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "everything must let go of the store"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(store);
+    let reopened = Store::open(state_dir.path()).unwrap();
+    assert!(
+        reopened.was_clean_shutdown(),
+        "the clean-shutdown marker must have been written"
+    );
+    let row = stored(&reopened);
+    assert_eq!(row.state, RepoState::Backfilling);
+    assert_eq!(row.generation, job.generation);
+    assert_eq!(
+        reopened.gate_len().unwrap(),
+        1,
+        "the held-back event is kept"
+    );
+    server_task.abort();
+}
+
+// ─── Shutdown while every backend call hangs ──────────────────────
+
+/// The whole shutdown, as `main` runs it, with a backend that has gone
+/// silent: every call to it stays pending, neither succeeding nor
+/// failing. At the signal three tasks are each inside such a call: the
+/// publisher in a write, the cursor persister in a save, the metrics
+/// emitter in a read. None of them may hold the shutdown:
+///
+/// - the cascade completes inside the 30 s budget;
+/// - the publisher keeps its full drain budget, then gives the write
+///   up (about 20 s);
+/// - the persister stops although its save never returned;
+/// - the final cursor save is tried and given up at its own bound
+///   (about 3 s more);
+/// - the emitter stops although its read never returned;
+/// - the cursor is where the last confirmed write left it: nothing
+///   was published, so it has not moved, and nothing newer was stored.
+///
+/// Real time, with `main`'s real budgets: this test takes about 23 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_with_a_backend_that_hangs_on_every_call_ends_in_budget() {
+    let frames = vec![decoder::sync_frame_for_tests(
+        "did:plc:someone",
+        Some("3ksync1"),
+        42,
+    )];
+    let (base, server_task) = start_mock_ws(frames).await;
+    let url = format!("{base}/xrpc/com.atproto.sync.subscribeRepos");
+
+    let backend = Arc::new(InMemoryBackend::new());
+    backend.set_fail_mode(FailMode::Hang).await;
+    let cursors = Cursors::new();
+    // A cursor from earlier, so the persister has something to save.
+    cursors.advance(&url, 10).await;
+    let metrics = Metrics::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (event_tx, event_rx) = mpsc::channel::<PublishOp>(128);
+    let (filtered_tx, filtered_rx) = mpsc::channel::<PublishOp>(128);
+    let (decoder_to_router, router_to_publisher) = (event_tx.downgrade(), filtered_tx.downgrade());
+
+    let ws_reader = ws_reader::spawn_with_cursors(
+        relay_cfg(url.clone()),
+        WsReaderOptions::default(),
+        cursors.clone(),
+        shutdown_rx.clone(),
+        metrics.clone(),
+    );
+    let gauges = crate::metrics::ChannelGauges {
+        ws_to_decoder: ws_reader.frames_weak(),
+        decoder_to_router,
+        router_to_publisher,
+    };
+    let ws_state = ws_reader.state_reader();
+    let ws_control = ws_reader.control();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel::<decoder::PolicyExit>();
+    // `publish_sync`, so the sync frame is an event the publisher
+    // writes.
+    let publisher_cfg = crate::config::PublisherConfig {
+        publish_sync: true,
+        ..Default::default()
+    };
+    let decoder_h = decoder::spawn(
+        ws_reader,
+        event_tx,
+        metrics.clone(),
+        ws_control,
+        decoder::DecoderPolicies::from_cursor_config(&Default::default())
+            .with_stream_options(&publisher_cfg),
+        shutdown_tx.clone(),
+        exit_tx,
+    );
+    let router_h = router::spawn(
+        RouterOptions {
+            record_types: vec![],
+            forward_opless_commits: false,
+            tracked: None,
+        },
+        event_rx,
+        filtered_tx,
+    );
+    let publisher_h = publisher::spawn(
+        backend.clone(),
+        cursors.clone(),
+        test_publisher_opts(),
+        filtered_rx,
+        metrics.clone(),
+    );
+    let persister_h = spawn_persister(cursors.clone(), backend.clone(), Duration::from_millis(20));
+    let emitter_h = crate::metrics::spawn_emitter(
+        metrics.clone(),
+        gauges,
+        cursors.clone(),
+        ws_state,
+        backend.clone(),
+        "firehose:events".to_string(),
+        std::time::Instant::now(),
+        Duration::from_millis(50),
+        shutdown_rx.clone(),
+    );
+    let services = crate::StateServices {
+        store: None,
+        flusher: None,
+        hub: None,
+        ack_saver: None,
+        server: None,
+        server_stop_tx: watch::channel(false).0,
+        flush_before_cursor_save: None,
+    };
+
+    // All three are inside a call that will never return.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let hung = backend.hung_ops().await;
+        if ["xadd", "set_cursor", "oldest_event_timestamp"]
+            .iter()
+            .all(|op| hung.contains(op))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the publisher, persister and emitter must each be in a backend call, got {hung:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Shutdown, exactly as `run_pipeline` does it.
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(true);
+    let result = tokio::time::timeout(
+        crate::SHUTDOWN_BUDGET,
+        crate::shutdown_cascade(
+            decoder_h,
+            router_h,
+            None,
+            None,
+            None,
+            publisher_h,
+            persister_h,
+            emitter_h,
+            cursors.clone(),
+            backend.clone(),
+            services,
+        ),
+    )
+    .await
+    .expect("the shutdown must complete inside the overall budget");
+    let elapsed = started.elapsed();
+
+    // The publisher's budget and the final save's bound were both used
+    // in full, and nothing else took real time.
+    let expected = crate::PUBLISHER_JOIN_BUDGET + crate::FINAL_CURSOR_SAVE_BUDGET;
+    assert!(
+        elapsed >= expected - Duration::from_millis(200),
+        "shutdown took {elapsed:?}"
+    );
+    assert!(
+        elapsed < expected + Duration::from_secs(4),
+        "something besides the two budgets held the cascade, shutdown took {elapsed:?}"
+    );
+    assert!(elapsed < crate::SHUTDOWN_BUDGET);
+
+    let publisher_stats = result
+        .publisher
+        .expect("the publisher was forced out, not failed");
+    assert_eq!(publisher_stats.events_published, 0);
+    assert_eq!(
+        publisher_stats.redis_errors, 0,
+        "the write hung, it did not fail"
+    );
+
+    // One write, never retried. Two saves: the persister's and the
+    // final one. One read.
+    let hung = backend.hung_ops().await;
+    let count = |op: &str| hung.iter().filter(|h| ***h == *op).count();
+    assert_eq!(count("xadd"), 1, "{hung:?}");
+    assert_eq!(count("set_cursor"), 2, "{hung:?}");
+    assert_eq!(count("oldest_event_timestamp"), 1, "{hung:?}");
+
+    // The cursor did not pass the event that was never confirmed, and
+    // nothing was stored.
+    assert_eq!(result.final_cursors, vec![(url.clone(), 10)]);
+    assert!(backend.kv_snapshot().await.is_empty());
+    assert_eq!(backend.xlen("firehose:events").await.unwrap(), 0);
+    server_task.abort();
+}
+
+// ─── 0.3.0 feature metrics ─────────────────────────────────────────
+
+/// The emitter reads each optional feature from the part that owns it:
+/// a running repo gate over a real store, the worker and verifier
+/// counters, the resolver's cache size, and the outbox with its stream
+/// hub. Gauges are checked on the last event, counters by adding up
+/// every window (so the test does not depend on which tick saw what),
+/// and counts from before the emitter started must not appear.
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_metrics_reports_each_feature_from_its_live_source() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::backfill::BackfillCounters;
+    use crate::event::CommitEvent;
+    use crate::gate::{self, BackfillWiring, GateOptions};
+    use crate::metrics::{FeatureSources, OutboxSource};
+    use crate::outbox::{HubOptions, StreamHub};
+    use crate::repos::{FailureKind, RepoCommand, Repos, command_channel};
+    use crate::store::Store;
+    use crate::verify::VerifyCounters;
+
+    const A: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    const WAIT: Duration = Duration::from_secs(5);
+
+    let captured = capture::Captured::default();
+    let subscriber = tracing_subscriber::registry().with(capture::CaptureLayer(captured.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let periodic = |captured: &capture::Captured| -> Vec<capture::Record> {
+        captured
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.field("event_type") == Some("periodic_metrics"))
+            .cloned()
+            .collect()
+    };
+    let object = |record: &capture::Record, field: &str| -> serde_json::Value {
+        let text = record
+            .field(field)
+            .unwrap_or_else(|| panic!("`{field}` missing; got fields: {:?}", record.fields));
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("`{field}` is not JSON ({e}): {text}"))
+    };
+
+    // The outbox: three durable entries, acknowledged through id 2.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    for seq in 1..=3u64 {
+        store.append("commit", b"{}", Some(seq), None).unwrap();
+    }
+    store.flush(None).unwrap();
+    store.save_ack(2).unwrap();
+    let (_hub_stop_tx, hub_stop_rx) = watch::channel(false);
+    let hub = StreamHub::new(store.clone(), HubOptions::new(1000, false), hub_stop_rx).unwrap();
+
+    // The gate over two tracked repos, one job slot.
+    let mut repos = Repos::load(store.clone(), true).unwrap();
+    repos.add(vec![A.into(), B.into()]).await.unwrap();
+    let (input, input_rx) = mpsc::channel::<PublishOp>(16);
+    let (commands, commands_rx) = command_channel();
+    let (gated_tx, mut gated_rx) = mpsc::channel::<PublishOp>(16);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (jobs_tx, mut jobs_rx) = mpsc::channel(1);
+    let gate = gate::spawn_with(
+        repos,
+        GateOptions {
+            publish_sync: false,
+        },
+        Some(BackfillWiring {
+            jobs: jobs_tx,
+            concurrency: 1,
+            max_buffer_events_per_repo: 100,
+            desynced_retry: Duration::from_secs(24 * 3600),
+            error_retry_initial: Duration::from_secs(60),
+            error_retry_max: Duration::from_secs(3600),
+            tick: Duration::from_millis(10),
+            shutdown: shutdown_rx.clone(),
+        }),
+        input_rx,
+        commands_rx,
+        gated_tx,
+    );
+
+    // Counters that already have a history when the emitter starts.
+    let backfill = Arc::new(BackfillCounters::default());
+    backfill.completed.store(10, Ordering::Relaxed);
+    backfill.records.store(1000, Ordering::Relaxed);
+    backfill.signature_failures.store(50, Ordering::Relaxed);
+    let verify = Arc::new(VerifyCounters::default());
+    verify.signature_failures.store(100, Ordering::Relaxed);
+    verify.resolution_failures.store(7, Ordering::Relaxed);
+    let cached = Arc::new(AtomicU64::new(5));
+
+    let cursors = Cursors::new();
+    let (e_tx, _e_rx) = mpsc::channel::<PublishOp>(16);
+    let (f_tx, _f_rx) = mpsc::channel::<PublishOp>(16);
+    let (w_tx, _w_rx) = mpsc::channel::<crate::ws_reader::Frame>(16);
+    let throwaway = ws_reader::spawn_with_cursors(
+        relay_cfg("ws://127.0.0.1:1".into()),
+        WsReaderOptions::default(),
+        cursors.clone(),
+        shutdown_rx.clone(),
+        Metrics::new(),
+    );
+    let cached_for_gauge = cached.clone();
+    let emitter = crate::metrics::spawn_emitter_with_features(
+        Metrics::new(),
+        crate::metrics::ChannelGauges {
+            ws_to_decoder: w_tx.downgrade(),
+            decoder_to_router: e_tx.downgrade(),
+            router_to_publisher: f_tx.downgrade(),
+        },
+        cursors.clone(),
+        throwaway.state_reader(),
+        Arc::new(InMemoryBackend::new()),
+        "firehose:events".to_string(),
+        std::time::Instant::now(),
+        Duration::from_millis(40),
+        shutdown_rx.clone(),
+        FeatureSources {
+            gate: Some(gate.gauges.clone()),
+            backfill: Some(backfill.clone()),
+            verify: Some(verify.clone()),
+            did_cache: Some(Arc::new(move || cached_for_gauge.load(Ordering::Relaxed))),
+            outbox: Some(OutboxSource {
+                store: store.clone(),
+                hub: hub.clone(),
+            }),
+        },
+    );
+
+    // The first event proves the emitter has taken its starting
+    // totals; everything from here on belongs to some window.
+    let deadline = std::time::Instant::now() + WAIT;
+    while periodic(&captured).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no periodic_metrics event"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The gate: one repo's backfill fails with an event held back for
+    // it; the other, dispatched next, is resynced.
+    let first = timeout(WAIT, jobs_rx.recv()).await.unwrap().unwrap();
+    input
+        .send(PublishOp::Publish(
+            Event::Commit(CommitEvent {
+                repo: first.did.clone(),
+                commit: "bafycommit".into(),
+                rev: "3kaaa".into(),
+                since: None,
+                ops: vec![],
+                time: "2026-11-27T00:00:00.000Z".into(),
+                relay: "wss://relay.test".into(),
+            }),
+            1,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(WAIT, gated_rx.recv()).await.unwrap().unwrap(),
+        PublishOp::Skip { seq: 1, .. }
+    ));
+    commands
+        .send(RepoCommand::BackfillFailed {
+            did: first.did.clone(),
+            generation: first.generation,
+            kind: FailureKind::Error,
+            reason: "http_500".into(),
+        })
+        .await
+        .unwrap();
+    let second = timeout(WAIT, jobs_rx.recv()).await.unwrap().unwrap();
+    assert_ne!(second.did, first.did);
+    let (reply, replied) = oneshot::channel();
+    commands
+        .send(RepoCommand::Resync {
+            dids: vec![second.did.clone()],
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, replied)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .reset,
+        1
+    );
+
+    // The workers and the verifier.
+    backfill.completed.fetch_add(2, Ordering::Relaxed);
+    backfill.records.fetch_add(7, Ordering::Relaxed);
+    backfill.missing_records.fetch_add(1, Ordering::Relaxed);
+    backfill.bad_records.fetch_add(3, Ordering::Relaxed);
+    backfill.signature_failures.fetch_add(2, Ordering::Relaxed);
+    verify.signature_failures.fetch_add(3, Ordering::Relaxed);
+    verify.op_proof_incomplete.fetch_add(4, Ordering::Relaxed);
+    verify.resolution_failures.fetch_add(1, Ordering::Relaxed);
+    verify.unverifiable_dropped.fetch_add(6, Ordering::Relaxed);
+    cached.store(42, Ordering::Relaxed);
+
+    // Last, one more outbox entry that no durable commit follows.
+    store.append("commit", b"{}", Some(4), None).unwrap();
+
+    // Wait for an event that shows all of it, then stop.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let events = periodic(&captured);
+        let last = events.last().unwrap();
+        let repos = object(last, "repos");
+        let outbox = object(last, "outbox");
+        if repos["repos_by_state"]["error"] == 1
+            && repos["repos_by_state"]["pending"] == 1
+            && outbox["outbox_depth"] == 4
+            && last.field("did_cache_entries") == Some("42")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the metrics never showed the final state; last event: {:?}",
+            last.fields
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let further windows pass with nothing happening in them. If a
+    // window were counted from the start instead of from the previous
+    // event, what happened above would be reported again in each.
+    let seen = periodic(&captured).len();
+    let deadline = std::time::Instant::now() + WAIT;
+    while periodic(&captured).len() < seen + 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the emitter stopped emitting"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    emitter.join().await;
+    drop(input);
+    timeout(WAIT, gate.join()).await.expect("the gate exits");
+    throwaway.shutdown().await;
+
+    let events = periodic(&captured);
+    let last = events.last().unwrap();
+
+    // Gauges, as they are at the end.
+    let repos = object(last, "repos");
+    assert_eq!(repos["tracked_repos"], 2);
+    assert_eq!(
+        repos["repos_by_state"],
+        serde_json::json!({
+            "active": 0, "backfilling": 0, "desynced": 0, "error": 1, "pending": 1
+        })
+    );
+    assert_eq!(
+        repos["repos_by_error_reason"],
+        serde_json::json!({"http_500": 1})
+    );
+    assert_eq!(repos["gate_buffered_events"], 1);
+    assert_eq!(
+        object(last, "outbox"),
+        serde_json::json!({
+            "outbox_depth": 4,
+            "outbox_unacked": 2,
+            "outbox_durable_lag": 1,
+            "ws_clients": 0,
+            "ws_takeovers_in_window": 0
+        }),
+        "four entries, acknowledged through 2, the last one not durable yet"
+    );
+    assert_eq!(last.field("did_cache_entries"), Some("42"));
+
+    // Counters: every window added up is what happened since the
+    // emitter started, and nothing from before it.
+    let total = |field: &str, path: &[&str]| -> u64 {
+        events
+            .iter()
+            .map(|event| {
+                let mut value = object(event, field);
+                for key in path {
+                    value = value[*key].take();
+                }
+                value
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("{field}.{path:?} is not a number"))
+            })
+            .sum()
+    };
+    assert_eq!(total("repos", &["repo_resets_in_window", "resync"]), 1);
+    for reason in ["overflow", "sync", "unverifiable", "desynced_wake"] {
+        assert_eq!(total("repos", &["repo_resets_in_window", reason]), 0);
+    }
+    assert_eq!(total("repos", &["gate_buffer_overflows_in_window"]), 0);
+    assert_eq!(total("backfill", &["backfills_completed_in_window"]), 2);
+    assert_eq!(total("backfill", &["backfill_records_in_window"]), 7);
+    assert_eq!(
+        total("backfill", &["backfill_missing_records_in_window"]),
+        1
+    );
+    assert_eq!(total("backfill", &["backfill_bad_records_in_window"]), 3);
+    assert_eq!(
+        total("verify", &["signature_failures_in_window"]),
+        5,
+        "three events and two snapshots published unverified"
+    );
+    assert_eq!(total("verify", &["op_proof_incomplete_in_window"]), 4);
+    assert_eq!(total("verify", &["resolution_failures_in_window"]), 1);
+    assert_eq!(total("verify", &["unverifiable_dropped_in_window"]), 6);
 }

@@ -1,94 +1,80 @@
-# Regenerating golden compatibility files
+# Regenerating golden files
 
-**Status:** empty / placeholder. See the TODO at the top of
-`src/golden_test.rs` — the golden test silently skips while
-`tests/golden/expected/` has no files. This is deliberate for
-phases 7–10; the real goldens land before production cutover in
-phase 11.
+**Status:** `tests/golden/expected/` is empty, so the golden test
+(`src/golden_test.rs`) prints a SKIP line and passes. It starts
+checking as soon as fixture/expected pairs are committed.
 
 ## What this proves
 
-Horizon-firehose replaces `firehose_consumer.py` in the Prism stack.
-The downstream worker (`redis_consumer_worker.py`) reads from
-`firehose:events` and doesn't care which producer wrote to the stream
-— as long as the per-event JSON payload matches what it expects.
+The golden files pin the event JSON that downstream consumers read
+from the stream. The contract is
+[docs/design/event-format.md](../../../docs/design/event-format.md).
+Each expected file is the reviewed JSON for one captured firehose
+frame. CI runs the decoder on the same frame and diffs the output.
+A mismatch is either a regression (the contract broke) or a deliberate
+format change (update the expected files on purpose, and the
+CHANGELOG with them).
 
-The golden files are the Python consumer's exact output for a curated
-set of captured firehose frames. CI runs the Rust decoder on the
-same inputs and diffs the JSON output. A mismatch is either a
-compatibility regression (we broke the contract) or a deliberate
-schema change (update the goldens with intent).
-
-This is the compatibility-testing strategy from DESIGN.md §5
-"compatibility" and adversarial round-5 finding F42 ("CI depending
-on live Python consumer was over-engineered") — pre-compute once,
-commit to the repo, regenerate only on schema changes.
+Expected files are generated once, reviewed, and committed. They are
+regenerated only when the event format changes.
 
 ## Directory layout
 
 ```
 tests/golden/
-├── REGENERATE.md           # you are here
-├── fixtures/               # curated subset of captured frames
+├── REGENERATE.md           # this file
+├── fixtures/               # curated captured frames
 │   ├── 001-post-create.bin
 │   ├── 002-post-delete.bin
-│   ├── 003-like.bin
-│   └── …                   # 20–50 frames, diverse $type coverage
-└── expected/               # Python consumer's output for each
+│   └── …
+└── expected/               # reviewed event JSON, one per fixture
     ├── 001-post-create.json
     ├── 002-post-delete.json
-    ├── 003-like.json
-    └── …                   # exactly one JSON per fixture file
+    └── …
 ```
 
-Filenames must match between `fixtures/` and `expected/` (sans
+Filenames must match between `fixtures/` and `expected/` (without the
 extension). The test pairs them by basename.
 
 ## Selection criteria for fixtures
 
-Pick frames (from `tests/fixtures/` captures, or fresh
-`capture-fixtures` runs) that cover:
+Pick frames (from `tests/fixtures/`, or fresh `capture-fixtures` runs)
+that cover:
 
-- Every `$type` we need downstream compatibility for — at minimum:
-  `app.bsky.feed.post` (create, update, delete), `app.bsky.feed.like`,
-  `app.bsky.feed.repost`, `app.bsky.graph.follow`, `app.bsky.actor.profile`,
+- The common record types, at minimum: `app.bsky.feed.post` (create,
+  update, delete), `app.bsky.feed.like`, `app.bsky.feed.repost`,
+  `app.bsky.graph.follow`, `app.bsky.actor.profile`,
   `app.bsky.graph.block`.
 - Non-commit events: `#identity`, `#account`, `#handle`, `#tombstone`.
-- At least one `#info` frame with `OutdatedCursor`.
-- Edge cases: long facet lists (>10 facets), large embeds
-  (>100 KB), unicode-heavy text, null optional fields.
+- Edge cases: long facet lists (more than 10 facets), large embeds
+  (over 100 KB), unicode-heavy text, null optional fields, a record
+  with an unknown `$type`.
 
-If you capture fresh frames, keep each one small (ideally <10 KB
-when possible — avoid the 1 MB outliers unless they *are* the edge
-case under test). Rename to the `NNN-description.bin` form above so
-the test output is readable.
+Keep each frame small where possible (ideally under 10 KB), unless
+size is the edge case under test. Name files `NNN-description.bin` so
+test output is readable.
 
-## Regeneration procedure
+## Procedure
 
-Pre-requisite: a working copy of the Hideaway dev environment with
-the Python firehose consumer importable. On `hearth.nearhorizon.site`
-or a local clone.
+1. Copy the chosen frames into `tests/golden/fixtures/`. Copy rather
+   than move frames from `tests/fixtures/`; that corpus is used by
+   other tests.
 
-1. Assemble the fixture set under `tests/golden/fixtures/`. You can
-   reuse existing `.bin` files from `tests/fixtures/` — copy, don't
-   move (the bulk corpus there is for phase-3 decoder stats, not
-   compatibility testing).
+2. For each fixture, produce the decoder's event JSON: decode the
+   frame with `decoder::decode_frame(&bytes, "ws://golden-test-relay")`
+   and serialise the event with `event.to_json_bytes()`. (A small helper
+   that does this for a directory of frames has not been written yet; a
+   throwaway test that prints the JSON works in the meantime.) Write it
+   to `tests/golden/expected/NNN-name.json`.
 
-2. For each fixture `NNN-name.bin`, run the Python consumer's
-   single-frame decoder and capture its Redis-stream-payload output
-   as pretty-printed JSON:
+3. **Review every expected file against
+   [event-format.md](../../../docs/design/event-format.md)** before
+   committing: check field names, types, null handling, CID and byte encodings, `path` / `collection` / `rkey`,
+   and the decoded record. The expected files are only worth having if
+   a human has checked them against the spec instead of trusting the
+   decoder that produced them.
 
-   ```bash
-   python3 scripts/decode_one_frame.py tests/golden/fixtures/NNN-name.bin \
-       > tests/golden/expected/NNN-name.json
-   ```
-
-   (`scripts/decode_one_frame.py` is a thin wrapper around
-   `firehose_consumer.py`'s per-frame decode path; it lives in the
-   Prism repo and needs to be kept in sync with any firehose
-   consumer changes there.)
-
-3. Canonicalize the JSON so diffs are meaningful:
+4. Canonicalise the JSON so diffs are stable:
 
    ```bash
    for f in tests/golden/expected/*.json; do
@@ -96,45 +82,40 @@ or a local clone.
    done
    ```
 
-   `jq -S` sorts object keys alphabetically. The Rust test canonicalizes
-   its own output the same way before comparing.
+   `jq -S` sorts object keys. The test canonicalises its own output the
+   same way before comparing.
 
-4. Commit **both** the fixtures and the expected files in one change.
+5. Commit the fixtures and expected files together.
 
-5. **Manually review the diff.** A regeneration that changes dozens
-   of expected files unexpectedly is usually a sign the Python side
-   drifted, not the Rust side — investigate before merging.
+6. On later regenerations, read the diff carefully. A change to many
+   expected files at once should match a deliberate format change in
+   the CHANGELOG; if it doesn't, it is a regression.
 
-## What the Rust test checks
+## What the test checks
 
-For every `tests/golden/fixtures/NNN-name.bin`:
+For every `tests/golden/fixtures/NNN-name.bin` with a matching
+expected file:
 
-1. Read the binary frame.
-2. Call `decoder::decode_frame(&bytes, "ws://test-relay")`.
-3. If the decoded variant is `DecodedFrame::Event { event, .. }`,
-   serialize `event` via `event.to_json_bytes()`, parse back as
-   `serde_json::Value`, canonicalize (sort keys), and compare to
-   the expected JSON file loaded the same way.
-4. If the decoded variant is `Skipped` / `Info` / `OutdatedCursor`,
-   expect a matching sentinel shape in the expected file
-   (TBD — see phase-11 follow-up; this is the "skip-or-control"
-   bucket and the goldens for those are thinner).
+1. Read the frame.
+2. Call `decoder::decode_frame(&bytes, "ws://golden-test-relay")`.
+3. If it decodes to `DecodedFrame::Event { event, .. }`, serialise the
+   event with `event.to_json_bytes()`, canonicalise it (sorted keys),
+   and compare it to the canonicalised expected file.
+4. Any other variant (skipped or control frames) fails with a message
+   saying no expected-file shape exists for non-event frames yet. Define
+   one before committing such a pair.
 
-The test does **not** exercise the publisher, router, or Redis —
-only the decoder → event → JSON path. Publisher-level behavior
-(MAXLEN trimming, cursor advancement) is already covered by
+The test covers only the decoder → event → JSON path. Publisher
+behaviour (trimming, cursor advancement) is covered by
 `src/pipeline_test.rs` and `src/pipeline_main_test.rs`.
 
-## When the test fires vs when it skips
+## When the test runs, skips or fails
 
-- **Skip**: `tests/golden/fixtures/` is empty, or every fixture has
-  no corresponding `expected/NNN.json`. The test prints a SKIP
-  message (stderr) and returns OK. CI does not fail.
-- **Fail**: any fixture/expected pair mismatches. The test prints
-  the first diff it finds with a unified-diff-style view.
-- **Pass**: every pair matches.
+- **Skip:** no fixture has a matching expected file. The test prints a
+  SKIP line to stderr and passes.
+- **Fail:** any pair differs. The test reports the first differing
+  top-level field per pair.
+- **Pass:** every pair matches.
 
-This means committing new fixtures without regenerating expecteds
-is safe (they just don't participate in the check). Committing new
-expecteds without fixtures is also safe (same). The test only
-compares pairs that exist on both sides.
+Committing fixtures without expected files, or the reverse, is safe:
+only pairs present on both sides are compared.
