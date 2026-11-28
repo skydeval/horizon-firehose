@@ -64,7 +64,8 @@ pub enum RepoState {
     /// Backfill done (or disabled); live events flow straight through.
     Active,
     /// Backfill failed; retried at `next_attempt_at`; live events
-    /// buffered.
+    /// buffered. The exception is a repo that was too large
+    /// ([`RepoRow::is_parked`]): no retry time, live events skipped.
     Error,
     /// Account unavailable; events skipped until it wakes.
     Desynced,
@@ -117,7 +118,16 @@ pub struct RepoRow {
     pub crash_attempts: u32,
     /// When the next backfill attempt is due (Unix milliseconds).
     pub next_attempt_at: Option<i64>,
+    /// For a repo in `error` with reason `car_too_large`: the
+    /// `repos.max_car_bytes` it was fetched under when it turned out
+    /// too large. Not written for any other row, and absent from rows
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_car_bytes: Option<u64>,
 }
+
+/// `error` reason: the repo is larger than `repos.max_car_bytes`.
+pub const REASON_CAR_TOO_LARGE: &str = "car_too_large";
 
 impl RepoRow {
     fn new(state: RepoState, added_at: i64) -> Self {
@@ -131,7 +141,18 @@ impl RepoRow {
             attempts: 0,
             crash_attempts: 0,
             next_attempt_at: None,
+            max_car_bytes: None,
         }
+    }
+
+    /// Whether the repo is set aside as too large: in `error` with
+    /// reason `car_too_large`. Fetching it again under the same limit
+    /// would download up to that limit only to fail the same way, so a
+    /// parked repo has no retry time and its live events are skipped
+    /// rather than held back. A resync, or a start with a larger
+    /// `repos.max_car_bytes`, puts it back in the queue.
+    pub fn is_parked(&self) -> bool {
+        self.state == RepoState::Error && self.error.as_deref() == Some(REASON_CAR_TOO_LARGE)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
@@ -252,7 +273,9 @@ pub enum RepoCommand {
 /// Where a failed backfill leaves the repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// Worth retrying soon: `error`, with backoff.
+    /// Worth retrying soon: `error`, with backoff. With the reason
+    /// [`REASON_CAR_TOO_LARGE`] it is `error` without a retry time
+    /// instead ([`RepoRow::is_parked`]).
     Error,
     /// The account is unavailable: `desynced`, buffer cleared.
     Desynced,
@@ -558,6 +581,7 @@ impl Repos {
                     row.state = RepoState::Pending;
                     row.error = None;
                     row.next_attempt_at = None;
+                    row.max_car_bytes = None;
                     changed.push((did, row));
                 }
                 None => untracked += 1,
@@ -779,6 +803,7 @@ mod tests {
             attempts: 2,
             crash_attempts: 1,
             next_attempt_at: Some(1_700_000_060_000),
+            max_car_bytes: None,
         };
         let bytes = row.encode().unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -799,6 +824,51 @@ mod tests {
         assert_eq!(RepoRow::decode(A, &bytes).unwrap(), row);
         let err = RepoRow::decode(A, b"not json").unwrap_err().to_string();
         assert!(err.contains(A), "{err}");
+    }
+
+    /// A row written by 0.3.0 or 0.3.1 has no `max_car_bytes`. It
+    /// loads, with the limit unknown; and a row that has no limit to
+    /// record is written exactly as those versions wrote it, so they
+    /// can read it back.
+    #[test]
+    fn a_row_without_the_recorded_limit_loads_and_the_limit_is_written_only_when_set() {
+        let old = br#"{"state":"error","gen":7,"added_at":1700000000000,"rev":null,
+            "last_rev":"3kbbb","error":"car_too_large","attempts":2,"crash_attempts":0,
+            "next_attempt_at":1700000060000}"#;
+        let row = RepoRow::decode(A, old).unwrap();
+        assert_eq!(row.max_car_bytes, None);
+        assert!(row.is_parked());
+        assert_eq!(row.next_attempt_at, Some(1_700_000_060_000));
+        let again: serde_json::Value = serde_json::from_slice(&row.encode().unwrap()).unwrap();
+        assert_eq!(
+            again,
+            serde_json::from_slice::<serde_json::Value>(old).unwrap(),
+            "a row with no recorded limit is written as before"
+        );
+
+        let parked = RepoRow {
+            next_attempt_at: None,
+            max_car_bytes: Some(268_435_456),
+            ..row
+        };
+        let json: serde_json::Value = serde_json::from_slice(&parked.encode().unwrap()).unwrap();
+        assert_eq!(json["max_car_bytes"], 268_435_456u64);
+        assert_eq!(
+            RepoRow::decode(A, &parked.encode().unwrap()).unwrap(),
+            parked
+        );
+
+        // Only `error` with that reason is parked.
+        let other = RepoRow {
+            error: Some("http_500".into()),
+            ..parked.clone()
+        };
+        assert!(!other.is_parked());
+        let desynced = RepoRow {
+            state: RepoState::Desynced,
+            ..parked
+        };
+        assert!(!desynced.is_parked());
     }
 
     #[test]

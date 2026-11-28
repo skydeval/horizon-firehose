@@ -1737,6 +1737,7 @@ async fn an_unresolvable_event_in_tracked_drop_mode_resets_the_repo() {
             jobs: jobs_tx,
             concurrency: 2,
             max_buffer_events_per_repo: 1000,
+            max_car_bytes: 64 * 1024 * 1024,
             desynced_retry: Duration::from_secs(3600),
             error_retry_initial: Duration::from_secs(60),
             error_retry_max: Duration::from_secs(3600),

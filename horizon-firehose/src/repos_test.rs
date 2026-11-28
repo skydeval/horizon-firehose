@@ -385,6 +385,7 @@ async fn add_list_get_and_remove_round_trip_through_the_store() {
             "attempts": 0,
             "crash_attempts": 0,
             "next_attempt_at": null,
+            "max_car_bytes": null,
         })
     );
     let (status, body) = get(api.addr, "/repos/did:plc:nottracked").await;
@@ -542,7 +543,8 @@ async fn resync_is_409_without_backfill_and_resets_to_pending_with_it() {
     let (gate, _) = without.stop().await;
     assert_eq!(gate.commands_applied, 0);
 
-    // A repo an earlier run left in `error`, waiting for its retry.
+    // A repo an earlier run left in `error`: too large for the limit
+    // of the time, so with no retry due.
     let failed = RepoRow {
         state: RepoState::Error,
         generation: 4,
@@ -552,7 +554,8 @@ async fn resync_is_409_without_backfill_and_resets_to_pending_with_it() {
         error: Some("car_too_large".into()),
         attempts: 3,
         crash_attempts: 0,
-        next_attempt_at: Some(1_700_000_480_000),
+        next_attempt_at: None,
+        max_car_bytes: Some(268_435_456),
     };
     let with = start(Setup {
         backfill: true,
@@ -567,6 +570,11 @@ async fn resync_is_409_without_backfill_and_resets_to_pending_with_it() {
     let (_, body) = get(with.addr, "/repos?state=error").await;
     assert_eq!(body["repos"][0]["error"], "car_too_large");
     assert_eq!(body["repos"][0]["gen"], 4);
+    // The full row says under which limit it was too large.
+    let (_, body) = get(with.addr, &format!("/repos/{A}")).await;
+    assert_eq!(body["error"], "car_too_large");
+    assert_eq!(body["max_car_bytes"], 268_435_456u64);
+    assert_eq!(body["next_attempt_at"], Value::Null);
 
     let (status, body) = post(
         with.addr,
@@ -583,9 +591,12 @@ async fn resync_is_409_without_backfill_and_resets_to_pending_with_it() {
             state: RepoState::Pending,
             error: None,
             next_attempt_at: None,
+            max_car_bytes: None,
             ..failed
         }
     );
+    let (_, body) = get(with.addr, &format!("/repos/{A}")).await;
+    assert_eq!(body["max_car_bytes"], Value::Null);
     assert!(with.tracked.contains(A));
     let (gate, _) = with.stop().await;
     assert_eq!(gate.commands_applied, 1);

@@ -48,6 +48,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::backend::{BackendError, StreamBackend};
 use crate::cursor::cursor_key;
+use crate::metrics::json_or_null;
 use crate::store::{OutboxEntry, Store, StoreError};
 
 /// Close code: the server is shutting down.
@@ -191,6 +192,16 @@ pub enum StreamMode {
     Ack,
     /// Delivery only (`?mode=tail`).
     Tail,
+}
+
+impl StreamMode {
+    /// The name used in logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamMode::Ack => "ack",
+            StreamMode::Tail => "tail",
+        }
+    }
 }
 
 /// Query parameters of `GET /stream`.
@@ -386,8 +397,8 @@ impl StreamHub {
             target: "horizon_firehose::metrics",
             event_type = "ws_client_connected",
             connection = conn_id,
-            mode = ?request.mode,
-            cursor = ?request.cursor,
+            mode = request.mode.as_str(),
+            cursor = %json_or_null(request.cursor),
             "stream client connected"
         );
 
@@ -416,7 +427,7 @@ impl StreamHub {
             target: "horizon_firehose::metrics",
             event_type = "ws_client_disconnected",
             connection = conn_id,
-            close_code = ?code,
+            close_code = %json_or_null(code.map(u64::from)),
             reason,
             "stream client disconnected"
         );

@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-28
+
+Three fixes from running 0.3.1 against live relays and PDSes. No config
+change is needed, and a 0.3.0 or 0.3.1 state store opens as it is.
+
+### Changed
+
+- Redirects are followed when a repo or a `did:web` document is
+  fetched, three at most for one fetch. Some PDS hosts answer `getRepo`
+  with a redirect to the host that holds the repo; accounts on such a
+  host could never be backfilled (`redirect_refused`). Each redirect is
+  checked like the first target: it must be `https`, an IP address in
+  the URL must be public, and a host name must resolve only to public
+  addresses. A redirect that fails the check, or a fourth one, still
+  ends in `redirect_refused`. With `repos.allow_private_fetch = true`
+  redirects are followed without those checks; the limit of three
+  stays.
+- A repo larger than `repos.max_car_bytes` is no longer fetched again on
+  a timer. It stays in `error` with `car_too_large`, no
+  `next_attempt_at`, and the limit it exceeded in a new `max_car_bytes`
+  field of `GET /repos/{did}`. Its live events are skipped while it
+  waits instead of being held back. It is fetched again on
+  `POST /repos/resync`, or when the process starts with a larger
+  `repos.max_car_bytes`. Repos that were already in `car_too_large`
+  before the upgrade are tried once at the first start.
+- Log lines: `ws_client_connected` writes `mode` as `ack` or `tail` and
+  `cursor` as a number or `null`; `ws_client_disconnected` writes
+  `close_code` the same way; `backfill_failed` writes `state` as `error`
+  or `desynced`. New INFO line `parked_repos_requeued` at startup when
+  repos that were too large are tried again.
+
+### Fixed
+
+- A repo over `repos.max_car_bytes` was downloaded again, up to the
+  limit, on every retry (as often as hourly, without end), and the
+  events held back for it eventually filled its buffer, which started
+  the fetch over once more.
+- The `resume_published` log line printed `reason` as `NoSavedCursor`
+  and an unknown `saved_cursor` as `None`. It now writes what the
+  `resume` entry carries: `no_saved_cursor`, `outdated_cursor` or
+  `relay_seq_reset`, and a number or `null`.
+
 ## [0.3.1] - 2026-11-28
 
 ### Security

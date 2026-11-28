@@ -140,7 +140,10 @@ backfill_concurrency = 4
 # Target size in bytes of one backfill entry. Must be below
 # publisher.max_event_size_bytes.
 backfill_entry_bytes = 524288
-# A repo larger than this is not backfilled (error "car_too_large").
+# A repo larger than this is not backfilled (error "car_too_large"). It
+# is not fetched again on a timer, and its live events are skipped while
+# it waits. It is fetched again after POST /repos/resync, or when the
+# process starts with a larger value here than the one it failed under.
 max_car_bytes = 268435456         # 256 MiB
 fetch_timeout_seconds = 300
 # Live events held for one repo while it is backfilled. At the limit the
@@ -153,10 +156,11 @@ backfill_share = 4
 desynced_retry_hours = 24
 # Repos, and did:web documents, are fetched from hosts that account
 # DIDs name. By default such a host must be https and must resolve only
-# to public addresses, and environment proxy settings are not used.
-# true lifts all three (redirects are refused either way). Needed for a
-# local test PDS, or when repo fetches must go through an egress proxy;
-# logged with a startup WARN.
+# to public addresses, and environment proxy settings are not used. Up
+# to three redirects are followed, each held to the same https and
+# address rules. true lifts all of these except the limit of three
+# redirects. Needed for a local test PDS, or when repo fetches must go
+# through an egress proxy; logged with a startup WARN.
 allow_private_fetch = false
 
 [state]

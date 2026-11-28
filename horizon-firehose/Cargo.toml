@@ -1,6 +1,6 @@
 [package]
 name = "horizon-firehose"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 # MSRV: redb 4.6 declares rust-version 1.90. (Before redb, the floor was
 # 1.88: proto-blue uses `let` chains, stabilised in 1.88, in
@@ -146,6 +146,11 @@ tempfile = "3"
 # Key pairs for signing test repos (backfill tests). Tests only; the
 # crate itself takes signature checks from proto-blue-repo.
 proto-blue-crypto = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+
+# A self-signed certificate, generated when the tests run, for the
+# local https server the redirect tests fetch from. Tests only. The
+# ring backend is the one already in the tree; no PEM support needed.
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
 
 # In-memory Redis for tests
 # (we'll figure out the right crate during phase 4 — options: `redis-test`, `mini-redis`, or a Docker harness)

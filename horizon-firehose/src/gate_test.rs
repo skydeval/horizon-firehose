@@ -111,6 +111,8 @@ struct Opts {
     max_buffer: u64,
     retry_initial: Duration,
     desynced_retry: Duration,
+    /// `repos.max_car_bytes` as the gate sees it.
+    max_car_bytes: u64,
 }
 
 impl Default for Opts {
@@ -124,6 +126,7 @@ impl Default for Opts {
             max_buffer: 1000,
             retry_initial: Duration::from_secs(60),
             desynced_retry: Duration::from_secs(24 * 3600),
+            max_car_bytes: 1_000_000,
         }
     }
 }
@@ -168,6 +171,7 @@ async fn start_on(
             jobs: jobs_tx,
             concurrency: opts.concurrency,
             max_buffer_events_per_repo: opts.max_buffer,
+            max_car_bytes: opts.max_car_bytes,
             desynced_retry: opts.desynced_retry,
             error_retry_initial: opts.retry_initial,
             error_retry_max: Duration::from_secs(3600),
@@ -1758,6 +1762,7 @@ async fn a_desynced_repo_is_retried_when_its_timer_fires() {
         attempts: 1,
         crash_attempts: 0,
         next_attempt_at: Some(next_attempt_at),
+        max_car_bytes: None,
     };
     store
         .repos_commit(
@@ -1796,6 +1801,237 @@ async fn an_unverifiable_event_resets_the_repo() {
     let stats = r.finish().await;
     assert_eq!(stats.resets_unverifiable, 1);
     assert_eq!(stats.unverifiable_dropped, 0);
+}
+
+// ─── Repos that are too large ──────────────────────────────────────
+
+const TOO_LARGE: &str = "car_too_large";
+
+/// A repo over `repos.max_car_bytes` would fail the same way on every
+/// retry. It stays in `error` with no retry time and the limit it
+/// failed under, its buffer goes in the same commit, and from then on
+/// its live events are skipped: however many arrive, nothing is held
+/// back, nothing overflows and nothing fetches it again. An
+/// unverifiable event does not reset it either. A resync does.
+#[tokio::test]
+async fn a_repo_that_is_too_large_is_parked_and_its_live_events_are_skipped() {
+    const BACKOFF_MS: u64 = 40;
+    let mut r = start(
+        &Opts {
+            // An ordinary error would be retried after 40 ms.
+            retry_initial: Duration::from_millis(BACKOFF_MS),
+            max_buffer: 3,
+            max_car_bytes: 4096,
+            ..Opts::default()
+        },
+        &[A],
+    )
+    .await;
+    let gauges = r.gate.gauges.clone();
+    let first = r.job().await;
+    r.send(commit(A, "3kaaa"), 1).await;
+    assert_eq!(r.next().await, Out::Skip(1));
+    assert_eq!(r.buffered(), 1);
+
+    r.failed(A, first.generation, FailureKind::Error, TOO_LARGE)
+        .await;
+    let row = r.wait_state(A, RepoState::Error).await;
+    assert_eq!(row.error.as_deref(), Some(TOO_LARGE));
+    assert_eq!(row.next_attempt_at, None, "no retry on a timer");
+    assert_eq!(row.max_car_bytes, Some(4096), "the limit it failed under");
+    assert_eq!(row.attempts, 1);
+    assert!(row.is_parked());
+    // Row and buffer changed in one durable commit.
+    let (_crash_dir, crashed) = r.crashed();
+    assert_eq!(row_in(&crashed, A).unwrap(), row);
+    assert_eq!(crashed.gate_len().unwrap(), 0, "the buffer went with it");
+    assert_eq!(r.buffered(), 0);
+
+    // Many times the backoff of an ordinary error: no new job.
+    r.no_job(10 * BACKOFF_MS).await;
+    assert_eq!(r.stored(A).unwrap(), row);
+
+    // Far more live events than the buffer limit. Each is a skip (the
+    // cursor moves on), none is held, and the repo is left alone.
+    for seq in 2..=13u64 {
+        let event = match seq % 3 {
+            0 => identity(A),
+            1 => sync(A, &format!("3kb{seq:02}")),
+            _ => commit(A, &format!("3kb{seq:02}")),
+        };
+        r.send(event, seq).await;
+        assert_eq!(r.next().await, Out::Skip(seq));
+        assert_eq!(r.buffered(), 0, "nothing is held for a parked repo");
+    }
+    // In tracked `drop` mode this resets any other repo.
+    r.input
+        .send(PublishOp::Unverifiable(commit(A, "3kccc"), 14))
+        .await
+        .unwrap();
+    assert_eq!(r.next().await, Out::Skip(14));
+    r.no_job(5 * BACKOFF_MS).await;
+    assert_eq!(r.stored(A).unwrap(), row, "nothing touched the row");
+
+    let snapshot = wait_gauges(&gauges, "the skips for the parked repo", |s| {
+        s.stats.parked_skipped == 13
+    })
+    .await;
+    assert_eq!(snapshot.repos_by_state.get("error"), Some(&1));
+    assert_eq!(
+        snapshot
+            .repos_by_error_reason
+            .iter()
+            .map(|(reason, count)| (reason.as_str(), *count))
+            .collect::<Vec<_>>(),
+        [(TOO_LARGE, 1)]
+    );
+    assert_eq!(snapshot.buffered_events, 0);
+
+    // A resync is the operator saying "try again".
+    assert_eq!(r.resync(&[A]).await.reset, 1);
+    let second = r.job().await;
+    assert_eq!(second.did, A);
+    assert!(second.generation > first.generation);
+    let row = r.stored(A).unwrap();
+    assert_eq!(row.state, RepoState::Backfilling);
+    assert_eq!((row.error, row.max_car_bytes), (None, None));
+    // Its events are held back again while it is fetched.
+    r.send(commit(A, "3kddd"), 15).await;
+    assert_eq!(r.next().await, Out::Skip(15));
+    assert_eq!(r.buffered(), 1);
+    r.done(A, second.generation, "3kccc").await;
+    assert_eq!(r.next().await, Out::Flushed("commit:3kddd".into()));
+    assert_eq!(r.next().await, Out::Barrier);
+    r.wait_state(A, RepoState::Active).await;
+
+    let stats = r.finish().await;
+    assert_eq!(stats.repos_parked, 1);
+    assert_eq!(stats.parked_skipped, 13);
+    assert_eq!(stats.jobs_dispatched, 2, "the first attempt and the resync");
+    assert_eq!(
+        (
+            stats.buffer_overflows,
+            stats.resets_overflow,
+            stats.resets_sync,
+            stats.resets_unverifiable
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+/// A parked repo survives restarts as it is. Only a start whose
+/// `repos.max_car_bytes` is larger than the limit on its row puts it
+/// back in the queue; the same limit, or a smaller one, does not.
+#[tokio::test]
+async fn a_restart_fetches_a_parked_repo_again_only_with_a_larger_limit() {
+    let opts = |max_car_bytes: u64| Opts {
+        max_car_bytes,
+        ..Opts::default()
+    };
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let mut r = start_in(dir, &opts(4096), &[A]).await;
+    let first = r.job().await;
+    r.failed(A, first.generation, FailureKind::Error, TOO_LARGE)
+        .await;
+    let parked = r.wait_state(A, RepoState::Error).await;
+    assert_eq!(parked.max_car_bytes, Some(4096));
+    let (mut dir, _) = r.stop(true).await;
+
+    // The same limit, then a smaller one: nothing is dispatched, the
+    // row is untouched, and live events are still skipped.
+    for limit in [4096, 1024] {
+        let mut r = start_in(dir, &opts(limit), &[]).await;
+        r.no_job(150).await;
+        assert_eq!(r.stored(A).unwrap(), parked, "limit {limit}");
+        r.send(commit(A, "3kaaa"), 1).await;
+        assert_eq!(r.next().await, Out::Skip(1));
+        assert_eq!(r.buffered(), 0);
+        let (next_dir, stats) = r.stop(true).await;
+        assert_eq!((stats.parked_requeued, stats.jobs_dispatched), (0, 0));
+        assert_eq!(stats.parked_skipped, 1);
+        dir = next_dir;
+    }
+
+    // One byte more than the recorded limit.
+    let mut r = start_in(dir, &opts(4097), &[]).await;
+    let second = r.job().await;
+    assert_eq!(second.did, A);
+    assert!(second.generation > first.generation);
+    let row = r.stored(A).unwrap();
+    assert_eq!(row.state, RepoState::Backfilling);
+    assert_eq!((row.error.clone(), row.max_car_bytes), (None, None));
+    assert_eq!(
+        row.attempts, parked.attempts,
+        "the count of failures is kept"
+    );
+    // Still too large: parked again, now under the new limit.
+    r.failed(A, second.generation, FailureKind::Error, TOO_LARGE)
+        .await;
+    let row = r.wait_state(A, RepoState::Error).await;
+    assert_eq!(row.max_car_bytes, Some(4097));
+    assert_eq!(row.next_attempt_at, None);
+    assert_eq!(row.attempts, 2);
+    let (dir, stats) = r.stop(true).await;
+    assert_eq!(stats.parked_requeued, 1);
+
+    let mut r = start_in(dir, &opts(4097), &[]).await;
+    r.no_job(150).await;
+    let stats = r.finish().await;
+    assert_eq!(stats.parked_requeued, 0);
+}
+
+/// A store written by 0.3.0 or 0.3.1: the row of a repo that was too
+/// large has no recorded limit and a retry time, and events were held
+/// back for it. Whether the limit changed since cannot be known, so the
+/// first start tries it once, at once, with its held-back events kept.
+/// If it is still too large it is parked with the limit recorded, and
+/// later starts leave it alone.
+#[tokio::test]
+async fn a_too_large_repo_from_an_older_version_gets_one_attempt_and_is_then_parked() {
+    // An older version's store, made by running the gate up to a held-back
+    // event and then putting the row there as that version wrote it.
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let mut r = start_in(dir, &Opts::default(), &[A]).await;
+    let first = r.job().await;
+    r.send(commit(A, "3kaaa"), 1).await;
+    assert_eq!(r.next().await, Out::Skip(1));
+    let (dir, _) = r.stop(true).await;
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let retry_at = now_ms() + 3_600_000;
+    let old_row = format!(
+        r#"{{"state":"error","gen":{},"added_at":1700000000000,"rev":null,"last_rev":null,"error":"car_too_large","attempts":6,"crash_attempts":0,"next_attempt_at":{retry_at}}}"#,
+        first.generation
+    );
+    store
+        .repos_commit(&[(A.into(), old_row.into_bytes())], &[])
+        .unwrap();
+    assert_eq!(store.gate_len().unwrap(), 1);
+
+    let mut r = start_on(dir, store, &Opts::default(), &[]).await;
+    let second = r.job().await;
+    assert_eq!(second.did, A, "tried at once, an hour before its old timer");
+    assert!(second.generation > first.generation);
+    assert_eq!(r.buffered(), 1, "what was held back for it is kept");
+    // A replay of the held-back event is recognised.
+    r.send(commit(A, "3kaaa"), 1).await;
+    assert_eq!(r.next().await, Out::Skip(1));
+    assert_eq!(r.buffered(), 1);
+
+    r.failed(A, second.generation, FailureKind::Error, TOO_LARGE)
+        .await;
+    let row = r.wait_state(A, RepoState::Error).await;
+    assert_eq!(row.max_car_bytes, Some(Opts::default().max_car_bytes));
+    assert_eq!(row.next_attempt_at, None);
+    assert_eq!(row.attempts, 7);
+    assert_eq!(r.buffered(), 0);
+    let (dir, stats) = r.stop(true).await;
+    assert_eq!(stats.parked_requeued, 1);
+
+    let mut r = start_in(dir, &Opts::default(), &[]).await;
+    r.no_job(150).await;
+    assert_eq!(r.stored(A).unwrap(), row);
+    let stats = r.finish().await;
+    assert_eq!((stats.parked_requeued, stats.jobs_dispatched), (0, 0));
 }
 
 // ─── Dispatch ──────────────────────────────────────────────────────

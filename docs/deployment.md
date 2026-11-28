@@ -388,7 +388,7 @@ curl -s -H "$AUTH" "$API/stats"
 | `POST /repos/remove` | Also discards the repo's held-back events and cancels its backfill |
 | `POST /repos/resync` | 409 when `repos.backfill = false` |
 | `GET /repos` | `{"repos": [{"did", "state", "gen", "rev", "error"}], "cursor"}` in DID order. `limit` defaults to 100, at most 1000. Pass the returned `cursor` back for the next page; it is null on the last. `state` filters |
-| `GET /repos/{did}` | The repo's full row: also `added_at`, `last_rev`, `attempts`, `crash_attempts`, `next_attempt_at` (times in Unix milliseconds). 404 if not tracked |
+| `GET /repos/{did}` | The repo's full row: also `added_at`, `last_rev`, `attempts`, `crash_attempts`, `next_attempt_at` (times in Unix milliseconds) and `max_car_bytes` (null except for a repo that was too large; see [Repo states](#repo-states)). 404 if not tracked |
 | `GET /stats` | `{"repos": {"tracked", "by_state", "buffered_events"}, "outbox": {"depth", "oldest_id", "last_id", "durable_id"}}`; a part is null when its feature is off |
 
 Answers to a write other than 200:
@@ -412,7 +412,7 @@ A write that answered 200 is on disk.
 | `pending` | Waiting for a backfill worker |
 | `backfilling` | Being fetched and published |
 | `active` | Live |
-| `error` | The backfill failed; `error` says why and `next_attempt_at` when it is tried again (1 minute, doubling to 1 hour) |
+| `error` | The backfill failed; `error` says why and `next_attempt_at` when it is tried again (1 minute, doubling to 1 hour). A repo that was too large (`car_too_large`) has no `next_attempt_at`: see below |
 | `desynced` | The account is unavailable. Tried again when an event arrives for it, or after `desynced_retry_hours` |
 
 Reasons in `error` state:
@@ -421,11 +421,11 @@ Reasons in `error` state:
 | --- | --- |
 | `http_<status>` | The PDS answered `getRepo` with that status |
 | `fetch_failed`, `fetch_timeout` | The PDS could not be reached, or the fetch exceeded `fetch_timeout_seconds` |
-| `car_too_large` | The repo is larger than `max_car_bytes`. It will keep failing until the limit is raised |
+| `car_too_large` | The repo is larger than `max_car_bytes`. Not retried on a timer; see [Repos that are too large](#repos-that-are-too-large) |
 | `invalid_repo` | The fetched data is malformed, belongs to another account, or (in `drop` mode) its signature does not verify |
 | `resolve_failed` | The DID could not be resolved just now (directory error or timeout) |
 | `fetch_target_refused` | The account's PDS, or its `did:web` host, is not public `https`; see [Fetching through a proxy](#fetching-through-a-proxy) |
-| `redirect_refused` | The PDS answered with a redirect, which is never followed |
+| `redirect_refused` | The PDS answered with a redirect that was not followed: to plain `http`, to a loopback or private address, or the fourth redirect in a row |
 | `snapshot_behind_sync` | The PDS served a snapshot older than a change the relay had already announced. Normally one retry settles it |
 | `suspected_crash` | The process died three times while parsing this repo. Retried after 1 hour, doubling to 24 |
 | `state_store_failed` | The state store could not be written before parsing began |
@@ -436,11 +436,42 @@ Reasons in `desynced` state: `repo_takendown`, `repo_deactivated`,
 (the DID does not resolve or is tombstoned), `no_pds_endpoint` (the DID
 document names no PDS).
 
+### Repos that are too large
+
+A repo larger than `repos.max_car_bytes` fails with `car_too_large`.
+Fetching it again under the same limit would download up to
+`max_car_bytes` and fail the same way, so it is not retried on a
+timer. While it waits:
+
+- its row is in `error` with `"error": "car_too_large"`,
+  `"next_attempt_at": null`, and `"max_car_bytes"` set to the limit it
+  exceeded;
+- its live events are skipped, not held back (they would only pile up
+  for a backfill that is not coming). Nothing is lost for good: when
+  the repo is eventually backfilled, the snapshot is taken later than
+  all of them.
+
+It is fetched again when either of these happens:
+
+- you `POST /repos/resync` with its DID; or
+- the process starts with `repos.max_car_bytes` larger than the value
+  on its row. Raise the limit, restart, and every repo that failed
+  under a smaller limit is queued again. Memory use grows with the
+  limit; see [Tracked repos](#tracked-repos).
+
+To list them: `GET /repos?state=error` and look for `car_too_large`,
+or read `repos_by_error_reason` in `periodic_metrics`.
+
+After an upgrade from 0.3.0 or 0.3.1, repos already in `error` with
+`car_too_large` have no recorded limit. Each is tried once at the first
+start, and if it is still too large it then waits as described above.
+
 ### Fetching through a proxy
 
 Repos are fetched from hosts that accounts choose, so by default those
-fetches must go to public `https` addresses, never follow redirects,
-and ignore `HTTPS_PROXY`-style environment settings.
+fetches must go to public `https` addresses, follow a redirect only to
+another such address, and ignore `HTTPS_PROXY`-style environment
+settings.
 
 If your network only allows outbound traffic through a proxy, set
 
@@ -452,9 +483,9 @@ allow_private_fetch = true
 This makes the fetches use the environment's proxy settings. **It also
 turns off the built-in check that keeps them away from loopback and
 private addresses**; the two cannot be had separately. Configure the
-proxy itself to refuse internal destinations. Redirects remain refused
-in both modes, so a PDS that answers `getRepo` with a redirect cannot
-be backfilled.
+proxy itself to refuse internal destinations. Redirects are followed in
+both modes, three at most for one fetch; with this setting on they are
+not checked either.
 
 ## Shutdown and restarts
 
@@ -594,7 +625,9 @@ the output has accepted all of it, so backfills also stall while Redis
 is down.
 
 **A repo is in `error`.** The `error` field says why; see
-[Repo states](#repo-states). It is retried automatically. To retry now,
+[Repo states](#repo-states). It is retried automatically, except with
+`car_too_large` (see
+[Repos that are too large](#repos-that-are-too-large)). To retry now,
 `POST /repos/resync`.
 
 **The stream client is disconnected with code 4001.** Another

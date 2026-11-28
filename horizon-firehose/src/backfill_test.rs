@@ -1510,6 +1510,7 @@ async fn pipeline_with<R: RepoResolver>(resolver: Arc<R>, opts: BackfillOptions)
     let (entries_tx, entries_rx) = publisher::backfill_channel();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let metrics = Metrics::new();
+    let max_car_bytes = opts.max_car_bytes;
 
     let workers = backfill::spawn_workers(
         2,
@@ -1533,6 +1534,7 @@ async fn pipeline_with<R: RepoResolver>(resolver: Arc<R>, opts: BackfillOptions)
             jobs: jobs_tx,
             concurrency: 2,
             max_buffer_events_per_repo: 10_000,
+            max_car_bytes,
             desynced_retry: Duration::from_secs(24 * 3600),
             error_retry_initial: Duration::from_secs(60),
             error_retry_max: Duration::from_secs(3600),
@@ -2302,35 +2304,583 @@ async fn a_pds_name_that_resolves_to_a_private_address_is_refused() {
     w.handle.stop();
 }
 
-/// `getRepo` needs no redirect, and a redirect is a destination nobody
-/// checked: it is an error, and the place it points to is never
-/// fetched. This holds with `allow_private_fetch` too.
+// ─── Redirects ─────────────────────────────────────────────────────
+
+const GET_REPO: &str = "/xrpc/com.atproto.sync.getRepo";
+
+/// The certificate (DER) and private key (PKCS#8 DER) of the local
+/// https server below: self-signed, valid for the names `origin.test`,
+/// `mirror.test` and `web.test` and for `127.0.0.1`. Generated once per
+/// test run and kept only in memory.
+fn test_tls_identity() -> &'static (Vec<u8>, Vec<u8>) {
+    static IDENTITY: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let mut params = rcgen::CertificateParams::new(vec![
+            "origin.test".to_string(),
+            "mirror.test".to_string(),
+            "web.test".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        // It is its own issuer, and the client trusts it as a root.
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.der().to_vec(), key.serialize_der())
+    })
+}
+
+fn http_redirect(location: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+fn http_body(content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+/// A local server that speaks https with [`test_tls_identity`].
+struct HttpsServer {
+    port: u16,
+    /// `(host name, path with query)` of every request, in order.
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl HttpsServer {
+    fn requests(&self) -> Vec<(String, String)> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The paths asked of `host`.
+    fn paths_at(&self, host: &str) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter(|(name, _)| name == host)
+            .map(|(_, path)| path)
+            .collect()
+    }
+}
+
+/// Start an https server on loopback. `respond` gets the server's
+/// port, the request's host name (without the port) and its path with
+/// query, and returns the whole HTTP response; the connection is closed
+/// after it.
+fn https_server(
+    respond: impl Fn(u16, &str, &str) -> Vec<u8> + Send + Sync + 'static,
+) -> HttpsServer {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{Read, Write};
+
+    let (cert, key) = test_tls_identity();
+    let cert = CertificateDer::from(cert.clone());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let respond = Arc::new(respond);
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(socket) = socket else { break };
+            let (config, seen, respond) = (config.clone(), seen.clone(), respond.clone());
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+                let Ok(conn) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(conn, socket);
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match tls.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        // A failed handshake, or the client went away.
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let host = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+                    .map(|(_, value)| value.trim())
+                    .and_then(|value| value.split(':').next())
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock().unwrap().push((host.clone(), path.clone()));
+                let _ = tls.write_all(&respond(port, &host, &path));
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    HttpsServer { port, requests }
+}
+
+/// A client under the default policy that can reach the local https
+/// server: `internal.test` resolves to a private address, every other
+/// name to a public one, both checked as always; a connection that the
+/// check let through then goes to loopback, and the server's
+/// certificate is trusted. A URL with an IP-literal host is not
+/// resolved, so it connects to that address as written.
+fn public_only_client() -> reqwest::Client {
+    let lookup: fetch_guard::Lookup = Arc::new(|host: String| {
+        Box::pin(async move {
+            let ip = if host == "internal.test" {
+                "10.0.0.9"
+            } else {
+                "93.184.216.34"
+            };
+            Ok(vec![ip.parse().unwrap()])
+        })
+    });
+    fetch_guard::restrict_rerouted(
+        backfill::http_client_builder()
+            .connect_timeout(Duration::from_millis(500))
+            .add_root_certificate(reqwest::Certificate::from_der(&test_tls_identity().0).unwrap()),
+        lookup,
+        "127.0.0.1".parse().unwrap(),
+    )
+    .build()
+    .unwrap()
+}
+
+/// Some PDS hosts answer `getRepo` with a redirect to the host that
+/// holds the repo. Under the default policy a redirect to another
+/// public `https` host is followed, and the backfill completes from
+/// there.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redirect_from_the_pds_is_refused_and_never_followed() {
+async fn a_redirect_to_another_public_https_host_is_followed_and_the_backfill_completes() {
+    let car = plain_repo(DID, REV, &posts(3, 20)).car;
+    let server = https_server(move |port, host, path| match host {
+        "origin.test" => http_redirect(&format!("https://mirror.test:{port}{path}")),
+        "mirror.test" if path.starts_with(GET_REPO) => http_body("application/vnd.ipld.car", &car),
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    });
+    let origin = format!("https://origin.test:{}", server.port);
+    let mut w = start_workers_on(
+        TestResolver::to(&origin),
+        public_only(),
+        1,
+        None,
+        public_only_client(),
+    );
+    let _cancel = w.dispatch(DID, 1).await;
+    let entries = w.publish_until_barrier().await;
+    assert!(!entries.is_empty());
+    match w.report().await {
+        RepoCommand::BackfillDone { did, rev, .. } => {
+            assert_eq!(did, DID);
+            assert_eq!(rev, REV);
+        }
+        other => panic!("the backfill must complete, got {other:?}"),
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].0, "origin.test");
+    assert_eq!(requests[1].0, "mirror.test");
+    assert_eq!(
+        requests[0].1, requests[1].1,
+        "the redirect was followed as given"
+    );
+    assert!(requests[1].1.starts_with(GET_REPO));
+    w.handle.stop();
+}
+
+/// Under the default policy every redirect is a new target and is held
+/// to the rules of the first: plain `http`, an IP literal that is not a
+/// public address (private, link-local, loopback), and a name that
+/// resolves to a private address are all refused as
+/// `redirect_refused`, and nothing is sent to where they point. Two of
+/// the targets here are servers that would answer with a valid repo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_a_target_that_may_not_be_fetched_from_is_refused() {
+    let car = plain_repo(DID, REV, &posts(3, 20)).car;
+    let (plain, plain_url) = start_pds().await;
+    plain.serve(DID, Reply::Car(car.clone()));
+
+    let location = Arc::new(Mutex::new(String::new()));
+    let next = location.clone();
+    let server = https_server(move |_, host, path| {
+        if host == "origin.test" {
+            http_redirect(&next.lock().unwrap())
+        } else if path.starts_with("/moved") {
+            // Reached only if a refused redirect is followed.
+            http_body("application/vnd.ipld.car", &car)
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+    let port = server.port;
+    let origin = format!("https://origin.test:{port}");
+    let plain_port = plain_url.rsplit(':').next().unwrap();
+    let targets = [
+        // Plain http, at a name and at the loopback server itself.
+        format!("http://mirror.test:{plain_port}{GET_REPO}?did={DID}"),
+        format!("{plain_url}{GET_REPO}?did={DID}"),
+        // IP literals in private and link-local ranges.
+        "https://10.0.0.5/moved".to_string(),
+        "https://192.168.7.7:8443/moved".to_string(),
+        "https://169.254.169.254/latest/meta-data".to_string(),
+        "https://[fd00::7]/moved".to_string(),
+        // Loopback literals. The first is this very server, whose
+        // certificate covers 127.0.0.1: followed, it would succeed.
+        format!("https://127.0.0.1:{port}/moved"),
+        format!("https://[::1]:{port}/moved"),
+        format!("https://[::ffff:127.0.0.1]:{port}/moved"),
+        // A name, judged by what it resolves to.
+        format!("https://internal.test:{port}/moved"),
+    ];
+    for target in &targets {
+        *location.lock().unwrap() = target.clone();
+        let mut w = start_workers_on(
+            TestResolver::to(&origin),
+            public_only(),
+            1,
+            None,
+            public_only_client(),
+        );
+        assert_eq!(
+            w.failure(DID).await,
+            (FailureKind::Error, "redirect_refused".to_string()),
+            "a redirect to {target} must be refused"
+        );
+        w.handle.stop();
+    }
+    let requests = server.requests();
+    assert_eq!(
+        server.paths_at("origin.test").len(),
+        targets.len(),
+        "one request per attempt, each to the first host: {requests:?}"
+    );
+    assert_eq!(
+        requests.len(),
+        targets.len(),
+        "nothing was sent to a refused target: {requests:?}"
+    );
+    assert_eq!(plain.hits(), 0, "the plain http server was never contacted");
+}
+
+/// Three redirects are followed; a fourth is refused, under either
+/// policy, and what it points to is never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_more_than_three_redirects_is_refused() {
+    // `getRepo` at origin.test starts a chain of `hops` redirects,
+    // alternating between the two hosts, that ends at `/r/0`.
+    let car = plain_repo(DID, REV, &posts(3, 20)).car;
+    let hops = Arc::new(AtomicUsize::new(0));
+    let chain = hops.clone();
+    let server = https_server(move |port, host, path| {
+        let other = if host == "origin.test" {
+            "mirror.test"
+        } else {
+            "origin.test"
+        };
+        let left = match path.strip_prefix("/r/") {
+            Some(n) => n.parse::<usize>().unwrap(),
+            None => chain.load(Ordering::SeqCst),
+        };
+        if left == 0 {
+            http_body("application/vnd.ipld.car", &car)
+        } else {
+            http_redirect(&format!("https://{other}:{port}/r/{}", left - 1))
+        }
+    });
+    let origin = format!("https://origin.test:{}", server.port);
+    let asked = |server: &HttpsServer| -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|path| path.starts_with("/r/"))
+            .collect()
+    };
+
+    hops.store(3, Ordering::SeqCst);
+    let mut w = start_workers_on(
+        TestResolver::to(&origin),
+        public_only(),
+        1,
+        None,
+        public_only_client(),
+    );
+    let _cancel = w.dispatch(DID, 1).await;
+    w.publish_until_barrier().await;
+    assert!(
+        matches!(w.report().await, RepoCommand::BackfillDone { .. }),
+        "three redirects are followed"
+    );
+    w.handle.stop();
+    assert_eq!(asked(&server), ["/r/2", "/r/1", "/r/0"]);
+
+    server.requests.lock().unwrap().clear();
+    hops.store(4, Ordering::SeqCst);
+    let mut w = start_workers_on(
+        TestResolver::to(&origin),
+        public_only(),
+        1,
+        None,
+        public_only_client(),
+    );
+    assert_eq!(
+        w.failure(DID).await,
+        (FailureKind::Error, "redirect_refused".to_string()),
+        "a fourth redirect is refused"
+    );
+    w.handle.stop();
+    assert_eq!(
+        asked(&server),
+        ["/r/3", "/r/2", "/r/1"],
+        "the fourth redirect's target was never asked"
+    );
+}
+
+/// A plain-http server on loopback whose `getRepo` starts a chain of
+/// `hops` redirects that ends in the repo.
+async fn redirecting_pds(hops: Arc<AtomicUsize>, car: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    fn found(location: String) -> Response {
+        (
+            StatusCode::FOUND,
+            [(axum::http::header::LOCATION, location)],
+        )
+            .into_response()
+    }
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let app = Router::new()
+        .route(
+            GET_REPO,
+            get(move || {
+                let left = hops.load(Ordering::SeqCst);
+                async move { found(format!("/r/{}", left - 1)) }
+            }),
+        )
+        .route(
+            "/r/{left}",
+            get(move |Path(left): Path<usize>| {
+                let (car, count) = (car.clone(), count.clone());
+                async move {
+                    if left == 0 {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        car.into_response()
+                    } else {
+                        found(format!("/r/{}", left - 1))
+                    }
+                }
+            }),
+        );
+    (serve(app).await, served)
+}
+
+/// With `repos.allow_private_fetch` a redirect is followed without the
+/// scheme and address checks: plain http, on loopback, whatever the
+/// redirect status. The limit of three still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_allow_private_fetch_a_local_redirect_is_followed_up_to_the_limit() {
+    let car = plain_repo(DID, REV, &posts(3, 20)).car;
     let (target, target_url) = start_pds().await;
-    target.serve(DID, Reply::Car(plain_repo(DID, REV, &posts(3, 20)).car));
-    for status in [
+    target.serve(DID, Reply::Car(car.clone()));
+    let statuses = [
         "301 Moved Permanently",
         "302 Found",
         "307 Temporary Redirect",
-    ] {
+        "308 Permanent Redirect",
+    ];
+    for status in statuses {
         let redirecting = raw_server(
             format!(
-                "HTTP/1.1 {status}\r\nLocation: {target_url}/xrpc/com.atproto.sync.getRepo?did={DID}\r\n\
+                "HTTP/1.1 {status}\r\nLocation: {target_url}{GET_REPO}?did={DID}\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .into_bytes(),
         )
         .await;
         let mut w = start_workers(TestResolver::to(&redirecting), options(), 1);
-        assert_eq!(
-            w.failure(DID).await,
-            (FailureKind::Error, "redirect_refused".to_string()),
+        let _cancel = w.dispatch(DID, 1).await;
+        w.publish_until_barrier().await;
+        assert!(
+            matches!(w.report().await, RepoCommand::BackfillDone { .. }),
             "{status}"
         );
         w.handle.stop();
     }
-    assert_eq!(target.hits(), 0, "the redirect target was never fetched");
+    assert_eq!(target.hits(), statuses.len(), "each redirect was followed");
+
+    let hops = Arc::new(AtomicUsize::new(3));
+    let (chained, served) = redirecting_pds(hops.clone(), car).await;
+    let mut w = start_workers(TestResolver::to(&chained), options(), 1);
+    let _cancel = w.dispatch(DID, 1).await;
+    w.publish_until_barrier().await;
+    assert!(matches!(w.report().await, RepoCommand::BackfillDone { .. }));
+    w.handle.stop();
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+
+    hops.store(4, Ordering::SeqCst);
+    let mut w = start_workers(TestResolver::to(&chained), options(), 1);
+    assert_eq!(
+        w.failure(DID).await,
+        (FailureKind::Error, "redirect_refused".to_string()),
+        "the limit holds with the restrictions lifted"
+    );
+    w.handle.stop();
+    assert_eq!(served.load(Ordering::SeqCst), 1, "the end was not reached");
+
+    // A redirect that names no location cannot be followed.
+    let nowhere = raw_server(
+        b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    )
+    .await;
+    let mut w = start_workers(TestResolver::to(&nowhere), options(), 1);
+    assert_eq!(
+        w.failure(DID).await,
+        (FailureKind::Error, "redirect_refused".to_string())
+    );
+    w.handle.stop();
+}
+
+/// The same rules for a `did:web` document: a redirect to another
+/// public `https` host is followed, one to a loopback address is
+/// refused and reported as a refusal, not as "not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_did_web_document_follows_a_redirect_only_to_a_public_https_host() {
+    let location = Arc::new(Mutex::new(String::new()));
+    let next = location.clone();
+    let server = https_server(move |port, host, path| {
+        if host == "web.test" {
+            http_redirect(&next.lock().unwrap())
+        } else if path == "/documents/did.json" {
+            let did = format!("did:web:web.test%3A{port}");
+            let document = did_document(&did, "https://pds.example.test");
+            http_body("application/json", document.to_string().as_bytes())
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+    let port = server.port;
+    let did = format!("did:web:web.test%3A{port}");
+    let cfg = crate::config::VerifyConfig::default();
+    let identity = || {
+        Identity::with_web_client(
+            &cfg,
+            FetchPolicy::PUBLIC_ONLY,
+            crate::identity::FORCED_REFRESH_INTERVAL,
+            public_only_client(),
+        )
+        .unwrap()
+    };
+
+    *location.lock().unwrap() = format!("https://mirror.test:{port}/documents/did.json");
+    assert_eq!(
+        identity().resolve(&did, false).await.map(|repo| repo.pds),
+        Ok(Some("https://pds.example.test".to_string()))
+    );
+    assert_eq!(
+        server.paths_at("mirror.test"),
+        ["/documents/did.json"],
+        "the document came from the host the redirect named"
+    );
+
+    for refused in [
+        format!("https://127.0.0.1:{port}/documents/did.json"),
+        format!("http://mirror.test:{port}/documents/did.json"),
+        "https://10.0.0.5/documents/did.json".to_string(),
+    ] {
+        *location.lock().unwrap() = refused.clone();
+        assert_eq!(
+            identity().resolve(&did, false).await,
+            Err(ResolveError::Refused),
+            "a redirect to {refused}"
+        );
+    }
+    assert_eq!(
+        server.paths_at("mirror.test").len(),
+        1,
+        "no refused redirect was followed"
+    );
+    assert!(server.paths_at("127.0.0.1").is_empty());
+}
+
+/// End to end, for a repo over `repos.max_car_bytes`: it is fetched
+/// once, left in `error` without a retry time, with the limit on its
+/// row; its live events move the cursor and are not held; and a resync
+/// fetches it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repo_over_the_size_limit_is_fetched_once_and_again_only_on_a_resync() {
+    const LIMIT: u64 = 256 * 1024;
+    let (pds, url) = start_pds().await;
+    pds.serve(
+        DID,
+        Reply::Stream {
+            chunk_bytes: 64 * 1024,
+            chunks: 16,
+        },
+    );
+    let p = pipeline(
+        TestResolver::to(&url),
+        BackfillOptions {
+            max_car_bytes: LIMIT,
+            ..options()
+        },
+    )
+    .await;
+    p.add(DID).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    let row = loop {
+        let row = p.row(DID).unwrap();
+        if row.state == RepoState::Error {
+            break row;
+        }
+        assert!(std::time::Instant::now() < deadline, "{row:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(row.error.as_deref(), Some("car_too_large"));
+    assert_eq!(row.next_attempt_at, None, "not retried on a timer");
+    assert_eq!(row.max_car_bytes, Some(LIMIT));
+
+    for seq in 1..=5u64 {
+        p.input
+            .send(PublishOp::Publish(
+                live_commit(DID, &format!("3kzzzzzzzzzz{seq}")),
+                seq,
+            ))
+            .await
+            .unwrap();
+    }
+    p.wait_cursor(5).await;
+    assert_eq!(p.store.gate_len().unwrap(), 0, "nothing is held back");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pds.hits(), 1, "fetched once");
+    assert!(stream(&p.backend).await.is_empty());
+
+    // The operator asks again (here the repo now fits).
+    pds.serve(DID, Reply::Car(plain_repo(DID, REV, &posts(3, 20)).car));
+    p.resync(DID).await;
+    let row = p.wait_active(DID).await;
+    assert_eq!(pds.hits(), 2);
+    assert_eq!((row.error, row.max_car_bytes), (None, None));
+    assert_eq!(row.rev.as_deref(), Some(REV));
+    p.close().await;
 }
 
 /// A `did:web` DID names the host its document is fetched from. By

@@ -355,6 +355,17 @@ pub enum ResumeReason {
     RelaySeqReset,
 }
 
+impl ResumeReason {
+    /// The name the reason has in a `resume` entry, and in logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResumeReason::OutdatedCursor => "outdated_cursor",
+            ResumeReason::NoSavedCursor => "no_saved_cursor",
+            ResumeReason::RelaySeqReset => "relay_seq_reset",
+        }
+    }
+}
+
 /// A loss point on one relay. Events with seqs in
 /// `[first_lost_seq, continues_from)` were not published. Either bound
 /// can be unknown: `saved_cursor` and `first_lost_seq` are null when
@@ -518,6 +529,21 @@ mod tests {
         assert_eq!(v["first_lost_seq"], 11);
         assert_eq!(v["continues_from"], 50);
         assert_eq!(v["_relay"], "ws://r");
+    }
+
+    /// Logs use `as_str`; it must be the name the stream entry carries.
+    #[test]
+    fn a_resume_reason_has_one_name_in_logs_and_on_the_stream() {
+        for reason in [
+            ResumeReason::OutdatedCursor,
+            ResumeReason::NoSavedCursor,
+            ResumeReason::RelaySeqReset,
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::Value::String(reason.as_str().into())
+            );
+        }
     }
 
     #[test]

@@ -554,6 +554,16 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
+/// An optional number as a log field: the number, or `null`, as JSON
+/// writes it and as `periodic_metrics` logs
+/// `oldest_event_age_seconds`. Log it with `%`.
+pub(crate) fn json_or_null(value: Option<u64>) -> String {
+    match value {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
 /// Handle to the spawned metrics emitter task.
 pub struct EmitterHandle {
     pub(crate) task: JoinHandle<()>,

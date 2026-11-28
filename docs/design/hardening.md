@@ -147,7 +147,11 @@ recursive code sees it.
 - **Size.** The download is capped at `repos.max_car_bytes` as it
   streams; the `Content-Length` header is not trusted. The whole fetch
   is bounded by `repos.fetch_timeout_seconds`. DID documents are read
-  up to 1 MiB.
+  up to 1 MiB. A repo over the cap is not downloaded again on a timer:
+  it waits in `error` (`car_too_large`) until an operator raises the
+  limit or asks for a resync, and its live events are skipped
+  meanwhile, so an oversized repo costs one partial download, not one
+  per retry.
 - **Panics.** Each backfill, and each verification, runs under
   `catch_unwind`. A panic fails that one repo or event.
 - **Crash-loop guard.** Some failures cannot be caught (an abort, an
@@ -176,8 +180,16 @@ horizon-firehose will not let them point it at arbitrary places:
   the connection will actually use, inside the HTTP client's resolver,
   so a name cannot pass the check with one address and connect to
   another. IP literals are checked in every spelling.
-- **Redirects are never followed.** A PDS that answers `getRepo` with
-  a redirect fails that backfill (`redirect_refused`).
+- **A redirect is a new target, held to the same rules.** Some PDS
+  hosts answer `getRepo` with a redirect to the host that holds the
+  repo, so up to three redirects are followed for one fetch. Each one
+  must be `https`; if its host is an IP literal, that address must be
+  public (a literal is never resolved, so it is checked on the spot);
+  and a host name goes through the same resolver check as the first
+  one when the connection is made. A redirect that breaks a rule, or a
+  fourth redirect, fails that backfill with `redirect_refused`, and
+  nothing is sent to where it pointed. The same holds for a `did:web`
+  document.
 - Proxy settings from the environment (`HTTPS_PROXY` and the like) are
   not used for these fetches, because behind a proxy the name is
   resolved by the proxy and the address check could not be made.
@@ -190,8 +202,9 @@ a local test PDS. **It is also the only way to fetch through an egress
 proxy**: if your network requires one, you must set it, and you then
 rely on the proxy to keep these fetches away from internal addresses,
 because the built-in address check is off. There is no setting that
-uses a proxy and keeps the address check. Redirects stay refused either
-way.
+uses a proxy and keeps the address check. With the setting on,
+redirects are followed without the scheme and address checks; the limit
+of three stays.
 
 `verify.plc_url` is operator configuration and is not restricted.
 

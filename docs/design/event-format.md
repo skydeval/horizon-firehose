@@ -373,7 +373,10 @@ the HTTP server does not run; the token is never logged) and
 `max_stream_len` are null with the WebSocket output.
 
 **`resume_published`** (INFO, once per `resume` entry): `relay`,
-`reason`, `saved_cursor`, `first_lost_seq`, `continues_from`.
+`reason`, `saved_cursor`, `first_lost_seq`, `continues_from`, with the
+values the entry carries, written the same way: `reason` is
+`no_saved_cursor`, `outdated_cursor` or `relay_seq_reset`, and
+`saved_cursor` and `first_lost_seq` are a number or `null`.
 
 **`periodic_metrics`** (every 10 seconds):
 
@@ -408,8 +411,8 @@ like `channel_depths`.
 | --- | --- |
 | `tracked_repos` | Repos tracked |
 | `repos_by_state` | Count per state: `pending`, `backfilling`, `active`, `error`, `desynced` (all five always listed) |
-| `repos_by_error_reason` | Repos in `error`, per reason (see [deployment.md](../deployment.md#repo-states)) |
-| `gate_buffered_events` | Live events currently held back for repos being backfilled |
+| `repos_by_error_reason` | Repos in `error`, per reason (see [deployment.md](../deployment.md#repo-states)). `car_too_large` counts repos that wait for a larger `repos.max_car_bytes` or a resync |
+| `gate_buffered_events` | Live events currently held back for repos being backfilled (none for a `car_too_large` repo, whose events are skipped) |
 | `gate_buffer_overflows_in_window` | Repos whose backfill started over because too many events were held back |
 | `repo_resets_in_window` | Backfills started over, per cause: `resync`, `overflow`, `sync`, `unverifiable`, `desynced_wake` |
 
@@ -472,12 +475,13 @@ Other events worth knowing, all under the same target:
 | `server_started` | INFO | The HTTP server is listening |
 | `tracked_repos_loaded` | INFO | Tracked repos at startup, and how many came from `repos.dids` |
 | `backfill_completed` | INFO | One repo's snapshot was published |
-| `backfill_failed` | WARN | One repo's backfill failed, with the reason and the retry time |
+| `backfill_failed` | WARN | One repo's backfill failed: `reason`, the `state` it is left in (`error` or `desynced`), `attempts`, and `retry_in_secs`. A repo that was too large (`car_too_large`) is not retried on a timer; its line has `max_car_bytes` (the limit it exceeded) in place of `retry_in_secs` |
+| `parked_repos_requeued` | INFO | At startup: repos that had been too large are tried again, because `repos.max_car_bytes` was raised or no limit was recorded for them |
 | `backfill_job_panicked` | ERROR | A backfill hit a bug or hostile data; the repo is retried and the worker carries on |
 | `backfill_crashed_attempt`, `backfill_suspected_crash` | WARN | After an unclean exit: a repo was being parsed when the process died; at the third time it is set aside |
 | `gate_buffer_overflow` | WARN | Too many events were held back for a repo; its backfill starts over |
 | `verification_failed` | WARN | An event failed verification |
 | `verification_unresolvable` | WARN | An event's signing key could not be obtained |
-| `ws_client_connected`, `ws_client_disconnected`, `ws_client_superseded` | INFO, INFO, WARN | Stream connections |
+| `ws_client_connected`, `ws_client_disconnected`, `ws_client_superseded` | INFO, INFO, WARN | Stream connections. `mode` is `ack` or `tail`; `cursor` and `close_code` are a number or `null` |
 | `repo_gate_stopped_undrained`, `verifier_stopped_undrained` | INFO | Shutdown began while the output was not taking events; see [architecture.md](architecture.md#shutdown) |
 | `final_cursor_save_timed_out` | ERROR | The cursor save at shutdown got no answer within 3 seconds and was given up; the next start replays from the last periodic save |

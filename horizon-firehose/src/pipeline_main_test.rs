@@ -937,6 +937,125 @@ async fn spawn_instrumented_does_not_emit_on_clean_exit() {
     );
 }
 
+/// The `resume_published` log line reports a `resume` entry, with the
+/// entry's own values written the way the entry writes them: the
+/// reason by its snake_case name, a seq as a plain number, an unknown
+/// bound as `null`.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_published_logs_the_values_of_the_entry_it_reports() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::event::{CommitEvent, ResumeReason};
+
+    const RELAY: &str = "wss://relay.test";
+    let captured = capture::Captured::default();
+    let subscriber = tracing_subscriber::registry().with(capture::CaptureLayer(captured.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let commit = |rev: &str| {
+        Event::Commit(CommitEvent {
+            repo: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            commit: "bafycommit".into(),
+            rev: rev.into(),
+            since: None,
+            ops: vec![],
+            time: "2026-11-27T00:00:00.000Z".into(),
+            relay: RELAY.into(),
+        })
+    };
+    let backend = Arc::new(InMemoryBackend::new());
+    let (tx, rx) = mpsc::channel(16);
+    let handle = publisher::spawn(
+        backend.clone(),
+        Cursors::new(),
+        PublisherOptions {
+            publish_resume: true,
+            ..test_publisher_opts()
+        },
+        rx,
+        Metrics::new(),
+    );
+    // No cursor for the relay yet: both bounds of the loss are unknown.
+    for (reason, rev, seq) in [
+        (ResumeReason::NoSavedCursor, "3kaaa", 40),
+        // The cursor is 40 now, and the relay continues at 500.
+        (ResumeReason::OutdatedCursor, "3kbbb", 500),
+    ] {
+        tx.send(PublishOp::Resume {
+            relay: RELAY.into(),
+            reason,
+        })
+        .await
+        .unwrap();
+        tx.send(PublishOp::Publish(commit(rev), seq)).await.unwrap();
+    }
+    drop(tx);
+    let stats = handle.join().await.unwrap();
+    assert_eq!(stats.resumes_published, 2);
+
+    let records = captured.records.lock().unwrap().clone();
+    let logged: Vec<Vec<Option<&str>>> = records
+        .iter()
+        .filter(|r| r.field("event_type") == Some("resume_published"))
+        .map(|r| {
+            [
+                "relay",
+                "reason",
+                "saved_cursor",
+                "first_lost_seq",
+                "continues_from",
+            ]
+            .into_iter()
+            .map(|name| r.field(name))
+            .collect()
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            [
+                Some(RELAY),
+                Some("no_saved_cursor"),
+                Some("null"),
+                Some("null"),
+                Some("40")
+            ],
+            [
+                Some(RELAY),
+                Some("outdated_cursor"),
+                Some("40"),
+                Some("41"),
+                Some("500")
+            ],
+        ]
+    );
+
+    // The same values, written the same way, as on the stream.
+    let entries: Vec<serde_json::Value> = backend
+        .stream_entries("firehose:events")
+        .await
+        .into_iter()
+        .filter_map(|(_, _, fields)| {
+            let field = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(f, _)| f == name)
+                    .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+            };
+            (field("type").as_deref() == Some("resume"))
+                .then(|| serde_json::from_str(&field("data").unwrap()).unwrap())
+        })
+        .collect();
+    assert_eq!(entries.len(), 2);
+    for (entry, log) in entries.iter().zip(&logged) {
+        assert_eq!(entry["_relay"].as_str(), log[0]);
+        assert_eq!(entry["reason"].as_str(), log[1]);
+        assert_eq!(Some(entry["saved_cursor"].to_string().as_str()), log[2]);
+        assert_eq!(Some(entry["first_lost_seq"].to_string().as_str()), log[3]);
+        assert_eq!(Some(entry["continues_from"].to_string().as_str()), log[4]);
+    }
+}
+
 #[test]
 fn malformed_cursor_remediation_includes_everything_an_operator_needs() {
     // Phase 8.5 review finding 4.5: at 3am an operator debugging
@@ -2467,6 +2586,7 @@ async fn periodic_metrics_reports_each_feature_from_its_live_source() {
             jobs: jobs_tx,
             concurrency: 1,
             max_buffer_events_per_repo: 100,
+            max_car_bytes: 64 * 1024 * 1024,
             desynced_retry: Duration::from_secs(24 * 3600),
             error_retry_initial: Duration::from_secs(60),
             error_retry_max: Duration::from_secs(3600),

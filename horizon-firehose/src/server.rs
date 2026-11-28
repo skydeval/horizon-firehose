@@ -60,9 +60,12 @@
 //!   state. An empty parameter is the same as an absent one.
 //! - `GET /repos/{did}` → the whole row
 //!   (`did`, `state`, `gen`, `added_at`, `rev`, `last_rev`, `error`,
-//!   `attempts`, `crash_attempts`, `next_attempt_at`), or 404 if the
-//!   DID is not tracked. Times are Unix milliseconds. `last_rev` is
-//!   written with each state change, so it can be behind the stream.
+//!   `attempts`, `crash_attempts`, `next_attempt_at`, `max_car_bytes`),
+//!   or 404 if the DID is not tracked. Times are Unix milliseconds.
+//!   `last_rev` is written with each state change, so it can be behind
+//!   the stream. `max_car_bytes` is null except for a repo in `error`
+//!   with `car_too_large`, where it is the limit the repo exceeded;
+//!   such a repo has no `next_attempt_at`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -443,6 +446,7 @@ fn full_row(did: &str, row: &RepoRow) -> serde_json::Value {
         "attempts": row.attempts,
         "crash_attempts": row.crash_attempts,
         "next_attempt_at": row.next_attempt_at,
+        "max_car_bytes": row.max_car_bytes,
     })
 }
 

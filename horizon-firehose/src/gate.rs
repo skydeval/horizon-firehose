@@ -36,6 +36,9 @@
 //! - **`pending`, `backfilling`, `error`**: the event is held back. It
 //!   is deduplicated, appended to the gate buffer in the state store,
 //!   and a `Skip` goes downstream in its place, so the cursor moves on.
+//! - **`error` with reason `car_too_large`** (a parked repo, see
+//!   "Repos that are too large" below): `Skip`. Nothing is held back
+//!   and nothing resets the repo.
 //! - **`desynced`**: a commit, a sync or an `account` event with
 //!   `active: true` resets the repo, and the event is buffered as
 //!   above. Everything else is a `Skip`.
@@ -75,11 +78,31 @@
 //! and sets it `pending`, in one durable commit. The next dispatch
 //! gives it a new generation.
 //!
+//! # Repos that are too large
+//!
+//! A backfill that fails with `car_too_large` (the repo is larger than
+//! `repos.max_car_bytes`) would fail the same way on every retry, after
+//! downloading up to the limit each time. Such a repo is **parked**: it
+//! stays in `error` with that reason, with no `next_attempt_at`, and
+//! its row records the limit it failed under (`max_car_bytes`). In the
+//! same commit its buffer is deleted, and from then on its live events
+//! are skipped instead of held back: a repo that is never backfilled
+//! would otherwise fill its buffer, overflow, be reset and be fetched
+//! again, forever. The events are not lost for good, since the backfill
+//! that eventually succeeds is fetched later than all of them.
+//!
+//! A parked repo is fetched again only when:
+//!
+//! - an admin resync names it; or
+//! - at startup, `repos.max_car_bytes` is larger than the limit the row
+//!   records. A row parked by a version that did not record the limit
+//!   gets one attempt at startup, which records it.
+//!
 //! # Dispatch
 //!
 //! Due repos (`pending`; `error` and `desynced` past
-//! `next_attempt_at`) wait in a priority queue ordered by due time,
-//! then `added_at`. On each tick and after each command the gate takes
+//! `next_attempt_at`; never a parked repo) wait in a priority queue
+//! ordered by due time, then `added_at`. On each tick and after each command the gate takes
 //! due repos off it while fewer than `repos.backfill_concurrency` jobs
 //! are outstanding. Dispatching a repo allocates its generation from
 //! the store-wide counter and writes `backfilling` durably **before**
@@ -131,6 +154,10 @@
 //!   has no marker and counts nothing, so an unrelated kill does not
 //!   set innocent repos aside. The count resets on activation. The
 //!   markers are emptied in the same commit that records the counts.
+//! - Parked repos whose recorded limit is below the configured
+//!   `repos.max_car_bytes`, or that have none recorded, go back to
+//!   `pending`. The rest stay parked, and anything still in a parked
+//!   repo's buffer is deleted.
 //! - With `repos.backfill = false`, repos an earlier run left
 //!   `pending`, `error` or `backfilling` are activated: their buffer is
 //!   flushed in order (steps 2 to 4 above, with no snapshot and so
@@ -177,7 +204,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::event::Event;
 use crate::publisher::PublishOp;
-use crate::repos::{FailureKind, RepoCommand, RepoRow, RepoState, Repos, RowChange};
+use crate::repos::{
+    FailureKind, REASON_CAR_TOO_LARGE, RepoCommand, RepoRow, RepoState, Repos, RowChange,
+};
 use crate::store::{Store, StoreError};
 
 /// `error` reason: a buffered `sync` was newer than the snapshot.
@@ -225,6 +254,9 @@ pub struct BackfillWiring {
     pub concurrency: usize,
     /// `repos.max_buffer_events_per_repo`.
     pub max_buffer_events_per_repo: u64,
+    /// `repos.max_car_bytes`: recorded on a repo that fails as too
+    /// large, and compared at startup with what parked repos recorded.
+    pub max_car_bytes: u64,
     /// `repos.desynced_retry_hours`, as a duration.
     pub desynced_retry: Duration,
     /// First retry delay of a failed backfill; doubles up to
@@ -248,6 +280,7 @@ impl BackfillWiring {
             jobs,
             concurrency: cfg.backfill_concurrency as usize,
             max_buffer_events_per_repo: cfg.max_buffer_events_per_repo,
+            max_car_bytes: cfg.max_car_bytes,
             desynced_retry: Duration::from_secs(cfg.desynced_retry_hours.saturating_mul(3600)),
             error_retry_initial: Duration::from_secs(60),
             error_retry_max: Duration::from_secs(3600),
@@ -274,6 +307,12 @@ pub struct GateStats {
     pub duplicates_skipped: u64,
     /// Events for desynced repos that did not wake them.
     pub desynced_skipped: u64,
+    /// Events for parked repos (too large to backfill).
+    pub parked_skipped: u64,
+    /// Repos parked as too large.
+    pub repos_parked: u64,
+    /// Parked repos put back in the queue at startup.
+    pub parked_requeued: u64,
     /// Unverifiable events skipped because no reset is possible
     /// (`repos.backfill = false`).
     pub unverifiable_dropped: u64,
@@ -487,6 +526,8 @@ fn backoff_ms(initial: Duration, max: Duration, attempt: u32) -> i64 {
 fn due_at(row: &RepoRow) -> Option<i64> {
     match row.state {
         RepoState::Pending => Some(0),
+        // Too large: fetching it again would fail the same way.
+        RepoState::Error if row.is_parked() => None,
         RepoState::Error | RepoState::Desynced => Some(row.next_attempt_at.unwrap_or(0)),
         RepoState::Backfilling | RepoState::Active => None,
     }
@@ -590,6 +631,9 @@ impl Gate {
     /// (without backfill) activation of what an earlier run left gated.
     async fn startup(&mut self) -> Result<(), Stop> {
         self.recover_backfilling().await;
+        if self.repos.backfill() {
+            self.requeue_parked().await;
+        }
         self.rebuild_buffers().await;
         if self.repos.backfill() {
             let dids: Vec<String> = self.repos.iter().map(|(did, _)| did.clone()).collect();
@@ -677,6 +721,7 @@ impl Gate {
                     next.state = RepoState::Error;
                     next.error = Some(REASON_SUSPECTED_CRASH.to_string());
                     next.next_attempt_at = Some(now.saturating_add(wait));
+                    next.max_car_bytes = None;
                     suspected += 1;
                     warn!(
                         target: "horizon_firehose::metrics",
@@ -728,6 +773,66 @@ impl Gate {
         }
     }
 
+    /// Put parked repos back in the queue when this start could fetch
+    /// them: `repos.max_car_bytes` is larger than the limit the row
+    /// recorded, or the row recorded none (it was parked, or was merely
+    /// waiting for a timed retry, under a version that did not record
+    /// it; one attempt now records it). Everything else stays parked.
+    async fn requeue_parked(&mut self) {
+        let Some(limit) = self.wiring.as_ref().map(|w| w.max_car_bytes) else {
+            return;
+        };
+        let mut puts = Vec::new();
+        let mut unknown = 0u64;
+        for (did, row) in self.repos.iter() {
+            if !row.is_parked() {
+                continue;
+            }
+            match row.max_car_bytes {
+                Some(recorded) if limit <= recorded => continue,
+                Some(_) => {}
+                None => unknown += 1,
+            }
+            let mut next = row.clone();
+            next.state = RepoState::Pending;
+            next.error = None;
+            next.next_attempt_at = None;
+            next.max_car_bytes = None;
+            puts.push((did.clone(), next));
+        }
+        if puts.is_empty() {
+            return;
+        }
+        let requeued = puts.len() as u64;
+        let dids: Vec<String> = puts.iter().map(|(did, _)| did.clone()).collect();
+        let saved = self
+            .repos
+            .apply(RowChange {
+                puts,
+                clear_buffers: Vec::new(),
+            })
+            .await;
+        if let Err(err) = &saved {
+            // The stored rows are still parked, which the next start
+            // reads the same way. For this run they are pending.
+            error!(error = %err, "re-queueing repos that were too large could not be saved; \
+                continuing in memory");
+            for did in &dids {
+                self.repos.set_state_in_memory(did, RepoState::Pending);
+            }
+        }
+        self.stats.parked_requeued += requeued;
+        info!(
+            target: "horizon_firehose::metrics",
+            event_type = "parked_repos_requeued",
+            repos = requeued,
+            without_recorded_limit = unknown,
+            max_car_bytes = limit,
+            "repos that were too large to backfill are tried again: repos.max_car_bytes is \
+             larger than the limit they failed under, or no limit was recorded for them"
+        );
+    }
+
     /// Rebuild the dedupe state from the stored buffer, and delete
     /// entries that belong to no gated repo.
     async fn rebuild_buffers(&mut self) {
@@ -760,10 +865,16 @@ impl Gate {
         };
         let mut orphans: HashSet<String> = HashSet::new();
         for (did, meta) in entries {
-            let gated = matches!(
-                self.repos.state_of(&did),
-                Some(RepoState::Pending | RepoState::Backfilling | RepoState::Error)
-            );
+            // A parked repo holds nothing back (with backfill off it is
+            // about to be activated like any other gated repo, buffer
+            // and all).
+            let backfill = self.repos.backfill();
+            let gated = self.repos.row(&did).is_some_and(|row| {
+                matches!(
+                    row.state,
+                    RepoState::Pending | RepoState::Backfilling | RepoState::Error
+                ) && !(backfill && row.is_parked())
+            });
             if !gated {
                 orphans.insert(did);
                 continue;
@@ -814,10 +925,18 @@ impl Gate {
             // Not about a repo; nothing for the gate to decide.
             return Some(PublishOp::Publish(event, seq));
         };
-        let Some(state) = self.repos.state_of(&did) else {
+        let Some((state, parked)) = self.repos.row(&did).map(|row| (row.state, row.is_parked()))
+        else {
             self.stats.untracked_skipped += 1;
             return Some(skip(&event, seq));
         };
+        if parked && self.repos.backfill() {
+            // Too large to backfill: nothing is held back for it, and
+            // nothing here may reset it into another fetch. Whatever
+            // backfill it gets later is fetched after this event.
+            self.stats.parked_skipped += 1;
+            return Some(skip(&event, seq));
+        }
         if unverifiable {
             if self.repos.backfill() {
                 // The reset's backfill fetches the repo later than this
@@ -880,6 +999,7 @@ impl Gate {
                     row.state = RepoState::Active;
                     row.error = None;
                     row.next_attempt_at = None;
+                    row.max_car_bytes = None;
                     self.repos
                         .apply(RowChange {
                             puts: vec![(did.to_string(), row)],
@@ -1008,6 +1128,7 @@ impl Gate {
         row.state = RepoState::Pending;
         row.error = None;
         row.next_attempt_at = None;
+        row.max_car_bytes = None;
         let change = RowChange {
             puts: vec![(did.to_string(), row)],
             clear_buffers: vec![did.to_string()],
@@ -1268,6 +1389,7 @@ impl Gate {
         row.attempts = 0;
         row.crash_attempts = 0;
         row.next_attempt_at = None;
+        row.max_car_bytes = None;
         let change = RowChange {
             puts: vec![(did.to_string(), row)],
             clear_buffers: vec![did.to_string()],
@@ -1308,6 +1430,7 @@ impl Gate {
         row.state = RepoState::Error;
         row.error = Some(REASON_SNAPSHOT_BEHIND_SYNC.to_string());
         row.next_attempt_at = Some(now_ms().saturating_add(wait));
+        row.max_car_bytes = None;
         let change = RowChange {
             puts: vec![(did.to_string(), row)],
             clear_buffers: vec![did.to_string()],
@@ -1434,23 +1557,38 @@ impl Gate {
         let now = now_ms();
         row.attempts = row.attempts.saturating_add(1);
         row.error = Some(reason.clone());
+        row.max_car_bytes = None;
         let mut clear_buffers = Vec::new();
+        // `None`: no retry on a timer.
         let wait = match kind {
+            FailureKind::Error if reason == REASON_CAR_TOO_LARGE => {
+                // Parked. The limit it failed under goes on the row, so
+                // a later start can tell whether the limit was raised.
+                row.state = RepoState::Error;
+                row.max_car_bytes = self.wiring.as_ref().map(|w| w.max_car_bytes);
+                clear_buffers.push(did.to_string());
+                None
+            }
             FailureKind::Error => {
                 row.state = RepoState::Error;
-                self.error_backoff_ms(row.attempts)
+                Some(self.error_backoff_ms(row.attempts))
             }
             FailureKind::Desynced => {
                 row.state = RepoState::Desynced;
                 clear_buffers.push(did.to_string());
-                self.wiring
-                    .as_ref()
-                    .map(|w| duration_ms(w.desynced_retry))
-                    .unwrap_or(24 * 3_600_000)
+                Some(
+                    self.wiring
+                        .as_ref()
+                        .map(|w| duration_ms(w.desynced_retry))
+                        .unwrap_or(24 * 3_600_000),
+                )
             }
         };
-        row.next_attempt_at = Some(now.saturating_add(wait));
+        row.next_attempt_at = wait.map(|wait| now.saturating_add(wait));
         let attempts = row.attempts;
+        let max_car_bytes = row.max_car_bytes;
+        let state = row.state.as_str();
+        let buffer_cleared = !clear_buffers.is_empty();
         let change = RowChange {
             puts: vec![(did.to_string(), row)],
             clear_buffers,
@@ -1458,20 +1596,37 @@ impl Gate {
         match self.repos.apply(change).await {
             Ok(()) => {
                 self.stats.backfill_failures += 1;
-                if kind == FailureKind::Desynced {
+                if buffer_cleared {
                     self.buffers.remove(did);
                 }
                 self.queue(did);
-                warn!(
-                    target: "horizon_firehose::metrics",
-                    event_type = "backfill_failed",
-                    did = %did,
-                    reason = %reason,
-                    state = ?kind,
-                    attempts,
-                    retry_in_secs = wait / 1000,
-                    "backfill failed"
-                );
+                match wait {
+                    Some(wait) => warn!(
+                        target: "horizon_firehose::metrics",
+                        event_type = "backfill_failed",
+                        did = %did,
+                        reason = %reason,
+                        state,
+                        attempts,
+                        retry_in_secs = wait / 1000,
+                        "backfill failed"
+                    ),
+                    None => {
+                        self.stats.repos_parked += 1;
+                        warn!(
+                            target: "horizon_firehose::metrics",
+                            event_type = "backfill_failed",
+                            did = %did,
+                            reason = %reason,
+                            state,
+                            attempts,
+                            max_car_bytes,
+                            "backfill failed: the repo is larger than repos.max_car_bytes. It \
+                             is not retried on a timer and its live events are skipped; raise \
+                             repos.max_car_bytes and restart, or POST /repos/resync, to try again"
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!(did = %did, reason = %reason, error = %err, "a failed backfill could not be saved; retrying it");

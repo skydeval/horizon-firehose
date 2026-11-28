@@ -11,12 +11,15 @@
 //! 2. **Fetch** `GET {pds}/xrpc/com.atproto.sync.getRepo?did=…`. The
 //!    endpoint comes from the account's DID document and is not
 //!    trusted: unless `repos.allow_private_fetch` is set it must be
-//!    `https` and resolve only to public addresses, and a redirect is
-//!    never followed ([`crate::fetch_guard`]). A refused target is
-//!    `error` `fetch_target_refused`; a redirect is `error`
-//!    `redirect_refused`. The body is capped at `repos.max_car_bytes`
-//!    as it arrives, whatever `Content-Length` says, and the whole
-//!    fetch at `repos.fetch_timeout_seconds`. HTTP 400 with
+//!    `https` and resolve only to public addresses
+//!    ([`crate::fetch_guard`]). A refused target is `error`
+//!    `fetch_target_refused`. Up to three redirects are followed, each
+//!    held to the same rules; a redirect that breaks them, or a fourth,
+//!    is `error` `redirect_refused`. The body is capped at
+//!    `repos.max_car_bytes` as it arrives, whatever `Content-Length`
+//!    says, and the whole fetch at `repos.fetch_timeout_seconds`. A
+//!    repo over the cap is `error` `car_too_large` and is not tried
+//!    again on a timer (see [`crate::gate`]). HTTP 400 with
 //!    `RepoTakendown`, `RepoDeactivated`, `RepoSuspended` or
 //!    `RepoNotFound` is `desynced`; any other failure is `error`.
 //! 3. **Verify and walk**, on a dedicated thread with a 64 MiB stack
@@ -86,7 +89,7 @@ use crate::gate::Job;
 use crate::identity::{RepoResolver, ResolveError};
 use crate::metrics::Metrics;
 use crate::publisher::{BackfillEntry, BackfillOp};
-use crate::repos::{FailureKind, RepoCommand};
+use crate::repos::{FailureKind, REASON_CAR_TOO_LARGE, RepoCommand};
 use crate::router::op_matches_filter;
 use crate::store::Store;
 
@@ -105,7 +108,9 @@ const ERROR_BODY_LIMIT: usize = 64 * 1024;
 /// `error` reason: the PDS endpoint (or a `did:web` host) is not a
 /// target this process may fetch from.
 pub const REASON_TARGET_REFUSED: &str = "fetch_target_refused";
-/// `error` reason: the PDS answered `getRepo` with a redirect.
+/// `error` reason: the PDS answered `getRepo` with a redirect that was
+/// not followed (to a target that may not be fetched from, or one
+/// redirect too many).
 pub const REASON_REDIRECT_REFUSED: &str = "redirect_refused";
 /// `error` reason: the risk marker could not be written, so the repo
 /// was not parsed.
@@ -217,9 +222,10 @@ impl<R> Clone for WorkerContext<R> {
 }
 
 /// The HTTP client the workers fetch repos with, restricted by
-/// `policy`: it never follows a redirect, and unless private targets
-/// are allowed it refuses plain `http`, ignores proxy settings and
-/// connects only to public addresses.
+/// `policy`: unless private targets are allowed it refuses plain
+/// `http`, ignores proxy settings and connects only to public
+/// addresses. It follows no redirect by itself; the fetch follows up
+/// to three, each as a request of its own ([`fetch_guard::get`]).
 pub fn http_client(policy: FetchPolicy) -> Result<reqwest::Client, reqwest::Error> {
     fetch_guard::restrict(http_client_builder(), policy).build()
 }
@@ -581,34 +587,37 @@ async fn fetch_repo(
     // The endpoint is whatever the account's DID document says. The
     // scheme and an IP-literal host are checked here; a host name is
     // checked by the client's resolver when it connects.
-    if let Err(refused) = fetch_guard::check_url(&url, opts.fetch_policy) {
-        warn!(did = %did, pds = %pds, reason = %refused, "not fetching the repo");
-        return Err(failed(FailureKind::Error, REASON_TARGET_REFUSED));
-    }
+    let mut url = match fetch_guard::check_url(&url, opts.fetch_policy) {
+        Ok(url) => url,
+        Err(refused) => {
+            warn!(did = %did, pds = %pds, reason = %refused, "not fetching the repo");
+            return Err(failed(FailureKind::Error, REASON_TARGET_REFUSED));
+        }
+    };
+    url.query_pairs_mut().append_pair("did", did);
     let fetch = async {
         let fetch_failed = |err: reqwest::Error| {
             debug!(did = %did, error = %err, "getRepo failed");
             failed(FailureKind::Error, "fetch_failed")
         };
-        let mut response = http
-            .get(&url)
-            .query(&[("did", did)])
-            .send()
-            .await
-            .map_err(|err| {
-                if fetch_guard::is_refusal(&err) {
-                    warn!(did = %did, pds = %pds, reason = %err, "not fetching the repo");
-                    failed(FailureKind::Error, REASON_TARGET_REFUSED)
-                } else {
-                    fetch_failed(err)
-                }
-            })?;
+        let sent = fetch_guard::get(http, url, opts.fetch_policy, |request| request).await;
+        let mut response = sent.map_err(|err| match err {
+            fetch_guard::GetError::Refused(reason) => {
+                warn!(did = %did, pds = %pds, reason = %reason, "not fetching the repo");
+                failed(FailureKind::Error, REASON_TARGET_REFUSED)
+            }
+            fetch_guard::GetError::RedirectRefused(reason) => {
+                warn!(did = %did, pds = %pds, reason = %reason,
+                    "not following a redirect of getRepo");
+                failed(FailureKind::Error, REASON_REDIRECT_REFUSED)
+            }
+            fetch_guard::GetError::Request(err) => fetch_failed(err),
+        })?;
         let status = response.status();
         if status.is_redirection() {
-            // The client does not follow redirects: the new location
-            // would be a second destination nobody checked, and
-            // `getRepo` needs none.
-            warn!(did = %did, pds = %pds, status = status.as_u16(), "the PDS answered getRepo with a redirect");
+            // Not one that could be followed: it names no location, or
+            // is not a redirect of the request at all.
+            warn!(did = %did, pds = %pds, status = status.as_u16(), "the PDS answered getRepo with a redirect that cannot be followed");
             return Err(failed(FailureKind::Error, REASON_REDIRECT_REFUSED));
         }
         if !status.is_success() {
@@ -637,7 +646,7 @@ async fn fetch_repo(
         // response's declared length is never trusted or pre-allocated.
         while let Some(chunk) = response.chunk().await.map_err(fetch_failed)? {
             if car.len().saturating_add(chunk.len()) > limit {
-                return Err(failed(FailureKind::Error, "car_too_large"));
+                return Err(failed(FailureKind::Error, REASON_CAR_TOO_LARGE));
             }
             car.extend_from_slice(&chunk);
         }

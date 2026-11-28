@@ -109,7 +109,7 @@ use crate::config::{OversizePolicy, StaleCursorPolicy};
 use crate::cursor::{Cursors, cursor_key};
 use crate::decoder::PolicyExit;
 use crate::event::{BackfillEvent, Capabilities, Event, ResumeEvent, ResumeReason};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, json_or_null};
 
 /// In-band pipeline message — the single item type on every channel
 /// between decoder / router / publisher. Phase 8.5 review finding 1.1:
@@ -1029,7 +1029,7 @@ fn pending_resume_event(
     {
         debug!(
             relay = %relay,
-            ?reason,
+            reason = reason.as_str(),
             cursor = c,
             continues_from,
             "resume marker with no gap; not publishing a resume entry"
@@ -1090,13 +1090,15 @@ async fn emit_resume<B: StreamBackend>(
     .await;
     if let XaddOutcome::Ok = outcome {
         stats.resumes_published += 1;
+        // The values as the entry carries them: the reason by its
+        // name, an unknown bound as `null`.
         info!(
             target: "horizon_firehose::metrics",
             event_type = "resume_published",
             relay = %relay,
-            ?reason,
-            saved_cursor = ?saved,
-            first_lost_seq = ?first_lost,
+            reason = reason.as_str(),
+            saved_cursor = %json_or_null(saved),
+            first_lost_seq = %json_or_null(first_lost),
             continues_from,
             "published resume entry for a loss point"
         );

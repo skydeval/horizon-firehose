@@ -124,6 +124,7 @@ Each tracked repo is in one of five states:
 | `backfilling` | A worker is fetching and publishing its snapshot | Held back |
 | `active` | Snapshot published (or backfill is off) | Published as they arrive |
 | `error` | The backfill failed; retried after 1 minute, doubling to 1 hour | Held back |
+| `error`, reason `car_too_large` | The repo is larger than `repos.max_car_bytes`. Not retried on a timer: only on `POST /repos/resync`, or at a start with a larger limit | Skipped |
 | `desynced` | The account is unavailable (deactivated, taken down, suspended, deleted, or its DID does not resolve) | Skipped |
 
 **The handoff.** The point of the gate is that adding a repo loses

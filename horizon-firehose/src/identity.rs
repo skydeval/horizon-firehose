@@ -38,8 +38,9 @@
 //!
 //! The directory (`verify.plc_url`) is operator configuration. The host
 //! of a `did:web` DID is not: it is fetched through a client restricted
-//! by [`crate::fetch_guard`] (https, public addresses only, no
-//! redirects), and a refused host is reported as
+//! by [`crate::fetch_guard`] (https, public addresses only, at most
+//! three redirects and each held to the same rules), and a refused
+//! host, at the first request or after a redirect, is reported as
 //! [`ResolveError::Refused`]. A document is read up to
 //! [`MAX_DOCUMENT_BYTES`].
 
@@ -339,30 +340,40 @@ impl GuardedFetcher {
                 "only GET is used for DID resolution".into(),
             ));
         }
-        let untrusted = req.url.ends_with(DID_WEB_SUFFIX);
-        let client = if untrusted {
-            if let Err(refused) = fetch_guard::check_url(&req.url, self.policy) {
-                note_refusal();
-                return Err(FetchError::Network(refused.to_string()));
+        let with_headers = |mut builder: reqwest::RequestBuilder| {
+            for (name, value) in &req.headers {
+                builder = builder.header(name, value);
             }
-            &self.web
-        } else {
-            &self.directory
+            builder
         };
-        let mut builder = client.get(&req.url);
-        for (name, value) in &req.headers {
-            builder = builder.header(name, value);
-        }
-        let mut response = builder.send().await.map_err(|err| {
-            if untrusted && fetch_guard::is_refusal(&err) {
-                note_refusal();
-            }
+        let request_failed = |err: reqwest::Error| {
             if err.is_timeout() {
                 FetchError::Timeout
             } else {
                 FetchError::Network(err.to_string())
             }
-        })?;
+        };
+        let mut response = if req.url.ends_with(DID_WEB_SUFFIX) {
+            // A host the DID names: checked, and so is every redirect.
+            let url = fetch_guard::check_url(&req.url, self.policy).map_err(|refused| {
+                note_refusal();
+                FetchError::Network(refused.to_string())
+            })?;
+            fetch_guard::get(&self.web, url, self.policy, with_headers)
+                .await
+                .map_err(|err| match err {
+                    fetch_guard::GetError::Request(err) => request_failed(err),
+                    refused => {
+                        note_refusal();
+                        FetchError::Network(refused.to_string())
+                    }
+                })?
+        } else {
+            with_headers(self.directory.get(&req.url))
+                .send()
+                .await
+                .map_err(request_failed)?
+        };
         let status = response.status().as_u16();
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -468,19 +479,29 @@ impl Identity {
         forced_interval: Duration,
         lookup: Lookup,
     ) -> Result<Self, reqwest::Error> {
-        let connect_timeout = Duration::from_millis(cfg.resolve_timeout_ms.max(1));
-        let directory = reqwest::Client::builder()
-            .user_agent(user_agent())
-            .connect_timeout(connect_timeout)
-            .build()?;
         let web = fetch_guard::restrict_with_lookup(
             reqwest::Client::builder()
                 .user_agent(user_agent())
-                .connect_timeout(connect_timeout),
+                .connect_timeout(Duration::from_millis(cfg.resolve_timeout_ms.max(1))),
             policy,
             lookup,
         )
         .build()?;
+        Self::with_web_client(cfg, policy, forced_interval, web)
+    }
+
+    /// [`Identity::with_options`] with the restricted client for
+    /// `did:web` hosts given. It must have been built for `policy`.
+    pub(crate) fn with_web_client(
+        cfg: &crate::config::VerifyConfig,
+        policy: FetchPolicy,
+        forced_interval: Duration,
+        web: reqwest::Client,
+    ) -> Result<Self, reqwest::Error> {
+        let directory = reqwest::Client::builder()
+            .user_agent(user_agent())
+            .connect_timeout(Duration::from_millis(cfg.resolve_timeout_ms.max(1)))
+            .build()?;
         let cache = Arc::new(BoundedDidCache::new(
             cfg.did_cache_ttl_seconds.saturating_mul(1000),
             CACHE_MAX_AGE_MS,
