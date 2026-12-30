@@ -61,6 +61,23 @@ every backfilled repo.
 3. Each operation the frame lists (after the record filter) is looked
    up in the repo tree the commit signs: a create or update must be in
    the tree with exactly that record CID, and a delete must be absent.
+4. Since 0.4.0, when the frame carries `prevData` (the root of the
+   repo tree before the commit): the operations must be exactly the
+   change from that tree to the signed one. Every operation of the
+   frame is undone on the signed tree (a create is removed, an update
+   is set back to its `prev`, a delete is put back with its `prev`),
+   and the result must be the tree `prevData` names. This runs on all
+   of the frame's operations, including those the record filter keeps
+   out of the stream. It fails a commit that leaves an operation out,
+   lists one that did not happen, or gives a wrong `prev` or a wrong
+   `prevData`. It also fails a commit with two operations on one path,
+   an update or delete without `prev`, a create with one, an operation
+   whose action is not create, update or delete, or a CAR whose first
+   root is not the commit. The check is proto-blue's
+   `verify_commit_event`.
+
+A commit without `prevData` gets checks 1 to 3 only. Hosts that predate
+`prevData` send such commits, and they are not treated as failures.
 
 A `#sync` gets checks 1 and 2 on the commit it carries. A backfilled
 repo gets the signature check on its head commit, after every block has
@@ -68,25 +85,32 @@ been checked against its CID and the repo confirmed to belong to the
 DID that was asked for. `identity`, `account`, `handle` and `tombstone`
 events carry no signature and pass unchecked.
 
-**What is not checked.** That the listed operations are *all* of the
-change. The tree lookup proves each listed operation is consistent with
-the signed tree after the commit. It does not compare that tree with
-the one before it (the `prevData` chain), so a relay could leave an
-operation out of a commit's list and the commit would still verify. A
-consumer that needs that guarantee must follow each repo's
-`since` → `rev` chain and resync on a break.
+**What is not checked.**
 
-If a frame does not carry enough of the tree to decide an operation,
-the commit passes on its signature and
-`op_proof_incomplete_in_window` counts it. An operation the tree
-contradicts fails the commit even when another one is undecidable.
+- That `prevData` is the tree the repo really had before. Each commit
+  is checked on its own, against the `prevData` it carries itself;
+  nothing is remembered from one commit of a repo to the next. So a
+  whole commit can still be withheld or replayed without any event
+  failing. A consumer that needs that guarantee must follow each
+  repo's `since` → `rev` chain and resync on a break.
+- For a commit without `prevData`: that the listed operations are
+  *all* of the change. Check 3 proves each listed operation is
+  consistent with the signed tree, and nothing compares that tree with
+  the one before it. Whoever relays a commit can also remove its
+  `prevData` and so have it checked this way.
+
+If a frame does not carry enough of the tree to decide an operation in
+check 3, or to undo one in check 4, the commit passes on its signature
+and on what could be decided, and `op_proof_incomplete_in_window`
+counts it. An operation the tree contradicts fails the commit even when
+another one is undecidable.
 
 **The two modes:**
 
 | Outcome | `warn` | `drop` |
 | --- | --- | --- |
 | Verified | Published | Published |
-| Failed (bad signature, wrong repo or rev, an operation the signed tree contradicts) | **Published**, logged, counted | Not published, logged, counted |
+| Failed (bad signature, wrong repo or rev, an operation the signed tree contradicts, operations that are not the change from `prevData`) | **Published**, logged, counted | Not published, logged, counted |
 | Signing key could not be obtained | Published, counted | Not published. In tracked mode with backfill, the repo is also backfilled again, so nothing is missed once the key can be obtained |
 
 A backfilled repo follows the same split: with a bad signature, `warn`
@@ -98,6 +122,12 @@ including an event that is known to be false, such as a commit whose
 signed tree contradicts its own operations. It exists to measure what
 `drop` would remove before turning `drop` on. Only `drop` stamps
 `"verified"` into `_cap`.
+
+Upgrading to 0.4.0 with `verify.mode = "drop"`: check 4 is new, so a
+commit that 0.3 published can now be left out. To see how many would
+be, run `warn` first and watch `inversion_failures_in_window`, which
+counts exactly these; the `verification_failed` lines give the reason.
+Other failures stay in `signature_failures_in_window`.
 
 **Key rotation.** A signature that fails is not rejected at once: the
 account's DID document is fetched again and the check repeated against
@@ -140,7 +170,12 @@ recursive code sees it.
 - **Proofs in frames.** The operation lookup on live commits is this
   project's own iterative walk with the same 64-level limit, not the
   recursive one. A frame built as a deep chain of nodes fails
-  verification instead of overflowing a stack.
+  verification instead of overflowing a stack. The `prevData` check
+  (0.4.0) runs after that lookup, in proto-blue, and does recurse, with
+  bounds of its own: the CBOR decoder refuses a block nested too deep,
+  a run of keyless nodes on top of a tree is refused beyond 128, and
+  below the first node with a key every level must sit one layer
+  lower, of at most 128.
 - **Nesting depth.** The byte-level depth scan used for frames also
   runs on a repo's header, commit, tree nodes and every record before
   they are decoded.

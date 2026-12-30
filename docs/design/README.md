@@ -85,6 +85,8 @@ indexer, not only the stack it was built for.
     stream.
 15. **Signature verification (0.3.0).** Commit signatures and the
     operations they cover can be checked, and failing events left out.
+    Since 0.4.0 a commit that carries `prevData` is also checked to
+    list exactly the change it made.
 16. **Old configs keep working.** A 0.2.0 config loads unchanged in
     0.3.0 and produces the same stream apart from three added JSON
     fields.
@@ -96,9 +98,13 @@ indexer, not only the stack it was built for.
 - **Fan-out without Redis.** Redis remains the way to let several
   independent consumers share one firehose connection. The WebSocket
   output serves one acknowledging consumer per instance.
-- **Proving a commit is complete.** Verification checks a commit's
-  signature and each listed operation against the signed tree. It does
-  not prove that the list is the whole change (the `prevData` chain).
+- **Proving a repo's history is complete.** Verification checks each
+  commit on its own: its signature, each listed operation against the
+  signed tree, and, when the commit carries `prevData`, that the list
+  is the whole change from that tree. It does not check that
+  `prevData` is the tree of the commit before, so it cannot tell that
+  a whole commit is missing. A commit without `prevData` is not proven
+  to list its whole change.
 - **Discovering repos.** Accounts to follow are named by the operator.
   There is no "every repo with records in collection X" or "every repo
   on a PDS".

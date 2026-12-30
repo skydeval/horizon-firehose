@@ -1,6 +1,6 @@
 [package]
 name = "horizon-firehose"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 # MSRV: redb 4.6 declares rust-version 1.90. (Before redb, the floor was
 # 1.88: proto-blue uses `let` chains, stabilised in 1.88, in
@@ -62,18 +62,18 @@ chrono = "0.4"
 # rustls stack is ring-only to match proto-blue-ws's transitive pin.
 
 # proto-blue (pinned to commit SHA — see "Working with proto-blue" in README)
-proto-blue-api = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
-proto-blue-ws = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734", features = ["rustls-tls"] }
-proto-blue-lex-cbor = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
-proto-blue-lex-data = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
-proto-blue-repo = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
-proto-blue-syntax = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+proto-blue-api = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
+proto-blue-ws = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1", features = ["rustls-tls"] }
+proto-blue-lex-cbor = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
+proto-blue-lex-data = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
+proto-blue-repo = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
+proto-blue-syntax = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
 # DID resolution for the backfill workers (PDS endpoint, signing key).
 # Only the HTTP transport: DNS handle resolution is not needed.
-proto-blue-identity = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734", default-features = false, features = ["fetch-reqwest"] }
+proto-blue-identity = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1", default-features = false, features = ["fetch-reqwest"] }
 # The DID-document accessors (`get_pds_endpoint`, `get_signing_did_key`).
 # Already in the tree as a dependency of the crates above.
-proto-blue-common = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+proto-blue-common = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
 
 # HTTP client for `com.atproto.sync.getRepo` (backfill). The same 0.12
 # line proto-blue already pulls in, with its default native-tls stack,
@@ -145,7 +145,7 @@ tempfile = "3"
 
 # Key pairs for signing test repos (backfill tests). Tests only; the
 # crate itself takes signature checks from proto-blue-repo.
-proto-blue-crypto = { git = "https://github.com/dollspace-gay/proto-blue", rev = "27fd59a26f322484d29da75ca3588013a4bed734" }
+proto-blue-crypto = { git = "https://github.com/dollspace-gay/proto-blue", rev = "e024aec79a23fd420599d0d20ad3d72ee70a99d1" }
 
 # A self-signed certificate, generated when the tests run, for the
 # local https server the redirect tests fetch from. Tests only. The

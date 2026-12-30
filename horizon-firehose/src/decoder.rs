@@ -27,6 +27,7 @@ use std::sync::atomic::Ordering;
 
 use proto_blue_lex_cbor::{CborError, decode, decode_all};
 use proto_blue_lex_data::{Cid, LexValue};
+use proto_blue_repo::firehose::{CommitEvent as FrameCommit, RepoOp, RepoOpAction};
 use proto_blue_repo::read_car;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -322,8 +323,9 @@ pub fn decode_frame(bytes: &[u8], relay: &str) -> Result<DecodedFrame, DecodeErr
 /// [`decode_frame`], and with `attach` also the verification material
 /// of a `#commit` or `#sync` frame: the blocks the frame carried (each
 /// already checked against its CID by the CAR reader) and the CID of
-/// its commit block. `None` for every other frame, and always `None`
-/// without `attach`.
+/// its commit block. A `#commit` that carries `prevData` also brings
+/// what the inversion check reads: see [`Proof::inversion`]. `None` for
+/// every other frame, and always `None` without `attach`.
 pub fn decode_frame_with_proof(
     bytes: &[u8],
     relay: &str,
@@ -435,6 +437,15 @@ fn decode_commit_with_proof(
     let time = map_str(body, "time")?.to_string();
     let blocks_bytes = map_bytes(body, "blocks")?;
     let ops_arr = map_array(body, "ops")?;
+    // `prevData` is read only for a verifier, and like `since` it never
+    // fails the commit: anything but a CID is "not there".
+    let prev_data = match body.get("prevData") {
+        Some(LexValue::Cid(cid)) if attach => Some(cid.clone()),
+        _ => None,
+    };
+    // Every op of the frame, for the inversion check. The router filters
+    // the event's own `ops` later; these stay whole.
+    let mut frame_ops: Result<Vec<RepoOp>, String> = Ok(Vec::new());
 
     let (_roots, block_map) =
         read_car(blocks_bytes).map_err(|e| DecodeError::Car(e.to_string()))?;
@@ -457,6 +468,12 @@ fn decode_commit_with_proof(
             }
         };
         let cid_str = cid_ref.map(Cid::to_string);
+        if prev_data.is_some() {
+            frame_ops = frame_ops.and_then(|mut list| {
+                list.push(frame_op(&action, &path, cid_ref, op_map)?);
+                Ok(list)
+            });
+        }
 
         let record = if action == "delete" {
             None
@@ -494,6 +511,25 @@ fn decode_commit_with_proof(
     let proof = attach.then(|| Proof {
         commit: Some(commit_ref.clone()),
         blocks: block_map,
+        inversion: prev_data.map(|prev_data| {
+            frame_ops.map(|ops| {
+                Box::new(FrameCommit {
+                    seq: i64::try_from(seq).unwrap_or(i64::MAX),
+                    // Deprecated flags, which the check ignores.
+                    rebase: false,
+                    too_big: false,
+                    repo: repo.clone(),
+                    commit: commit_ref.clone(),
+                    rev: rev.clone(),
+                    since: since.clone(),
+                    blocks: blocks_bytes.to_vec(),
+                    ops,
+                    blobs: Vec::new(),
+                    prev_data: Some(prev_data),
+                    time: time.clone(),
+                })
+            })
+        }),
     });
     Ok((
         DecodedFrame::Event {
@@ -510,6 +546,35 @@ fn decode_commit_with_proof(
         },
         proof,
     ))
+}
+
+/// One op of a `#commit` frame as the inversion check takes it: the
+/// action, the path, the record's CID and `prev`, the CID the path held
+/// before. Like `prevData`, a `prev` that is not a CID is "not there".
+/// An action that is none of the three cannot be inverted, and is
+/// reported as text for the verifier to fail the event with.
+fn frame_op(
+    action: &str,
+    path: &str,
+    cid: Option<&Cid>,
+    op: &BTreeMap<String, LexValue>,
+) -> Result<RepoOp, String> {
+    let action = match action {
+        "create" => RepoOpAction::Create,
+        "update" => RepoOpAction::Update,
+        "delete" => RepoOpAction::Delete,
+        other => return Err(format!("unknown action {other:?} on {path}")),
+    };
+    let prev = match op.get("prev") {
+        Some(LexValue::Cid(prev)) => Some(prev.clone()),
+        _ => None,
+    };
+    Ok(RepoOp {
+        action,
+        path: path.to_string(),
+        cid: cid.cloned(),
+        prev,
+    })
 }
 
 fn decode_identity(
@@ -650,6 +715,7 @@ fn decode_sync(
             Some((roots, blocks)) => Proof {
                 commit: roots.into_iter().next(),
                 blocks,
+                inversion: None,
             },
             None => Proof::default(),
         }

@@ -1,6 +1,7 @@
 //! Tests for signature verification: the tree walk, the check of one
-//! event, the verifier stage, and the resolver's single-flight,
-//! invalidation and bounded refresh.
+//! event, the inversion check of a commit with `prevData`, the verifier
+//! stage, and the resolver's single-flight, invalidation and bounded
+//! refresh.
 //!
 //! Repos are built with proto-blue's own tree and commit writers and
 //! signed with generated keys. The resolver is a mock where the test
@@ -22,7 +23,7 @@ use futures_util::SinkExt;
 use proptest::prelude::*;
 use proto_blue_crypto::{Keypair, P256Keypair, Signer};
 use proto_blue_lex_data::{Cid, LexValue};
-use proto_blue_repo::mst::{NodeData, TreeEntry, serialize_node_data};
+use proto_blue_repo::mst::{Mst, NodeData, TreeEntry, serialize_node_data};
 use proto_blue_repo::{
     BlockMap, MstNode, RepoError, SignedCommit, UnsignedCommit, blocks_to_car, proof_for_key,
     sign_commit, verify_key_in_proof,
@@ -140,6 +141,7 @@ impl Repo {
             Proof {
                 commit: Some(cid),
                 blocks,
+                inversion: None,
             },
         )
     }
@@ -383,6 +385,14 @@ fn failed(outcome: &Outcome) -> &str {
     match outcome {
         Outcome::Failed(why) => why,
         other => panic!("expected a failed verification, got {other:?}"),
+    }
+}
+
+/// The reason of a commit whose ops are not the change it made.
+fn not_the_change(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::InversionFailed(why) => why,
+        other => panic!("expected a failed inversion, got {other:?}"),
     }
 }
 
@@ -717,6 +727,7 @@ async fn the_signed_commit_must_be_for_this_repo_at_this_rev() {
     let mut without = Proof {
         commit: proof.commit.clone(),
         blocks: repo.blocks.clone(),
+        inversion: None,
     };
     assert!(failed(&check(&resolver, &event, &without).await).contains("not among"));
     without.commit = None;
@@ -728,6 +739,7 @@ async fn the_signed_commit_must_be_for_this_repo_at_this_rev() {
     let not_a_commit = Proof {
         commit: Some(junk),
         blocks,
+        inversion: None,
     };
     assert!(matches!(
         check(&resolver, &event, &not_a_commit).await,
@@ -755,6 +767,7 @@ async fn an_incomplete_proof_passes_on_the_signature_and_is_flagged() {
     let bare = Proof {
         commit: Some(commit_cid.clone()),
         blocks: only_commit,
+        inversion: None,
     };
     let event = commit_event(
         DID,
@@ -774,6 +787,7 @@ async fn an_incomplete_proof_passes_on_the_signature_and_is_flagged() {
     let partial = Proof {
         commit: Some(commit_cid.clone()),
         blocks: partial,
+        inversion: None,
     };
     let event = commit_event(
         DID,
@@ -812,6 +826,7 @@ async fn an_incomplete_proof_passes_on_the_signature_and_is_flagged() {
     let forged = Proof {
         commit: Some(forged_cid.clone()),
         blocks,
+        inversion: None,
     };
     let event = commit_event(
         DID,
@@ -844,6 +859,7 @@ async fn a_sync_is_verified_by_the_commit_it_carries() {
         Proof {
             commit: Some(cid),
             blocks,
+            inversion: None,
         }
     };
 
@@ -1236,6 +1252,7 @@ async fn outcomes_follow_the_mode_and_are_counted() {
         assert_eq!((stats.items_in, stats.items_out, stats.checked), (7, 7, 4));
         assert_eq!(load(&counters.verified), 1);
         assert_eq!(load(&counters.signature_failures), 2);
+        assert_eq!(load(&counters.inversion_failures), 0);
         assert_eq!(load(&counters.resolution_failures), 1);
         let dropped = mode == VerifyMode::Drop;
         assert_eq!(
@@ -1272,6 +1289,7 @@ async fn an_incomplete_proof_is_counted_by_the_stage() {
         Proof {
             commit: Some(commit_cid),
             blocks,
+            inversion: None,
         },
     )
     .await;
@@ -2114,4 +2132,659 @@ async fn only_verified_events_reach_the_stream_in_drop_mode() {
         decode_frame(&genuine, RELAY),
         Ok(DecodedFrame::Event { seq: 1, .. })
     ));
+}
+
+// ─── Commits with prevData ─────────────────────────────────────────
+
+/// What a path holds after an update.
+fn revised(key: &str) -> LexValue {
+    let collection = key.split('/').next().unwrap_or_default();
+    let mut map = BTreeMap::new();
+    map.insert("$type".to_string(), LexValue::String(collection.into()));
+    map.insert(
+        "text".to_string(),
+        LexValue::String(format!("{key}, edited")),
+    );
+    LexValue::Map(map)
+}
+
+fn cid_of(value: &LexValue) -> Cid {
+    proto_blue_lex_cbor::cid_for_lex(value).unwrap()
+}
+
+/// The tree of exactly these records: its root and every node.
+fn tree_of(records: &BTreeMap<String, Cid>) -> (Cid, BlockMap) {
+    let mut mst = MstNode::empty();
+    for (key, value) in records {
+        mst = mst.add(key, value.clone()).unwrap();
+    }
+    mst.get_all_blocks().unwrap()
+}
+
+enum Write {
+    Create(String),
+    Update(String),
+    Delete(String),
+}
+
+impl Write {
+    fn path(&self) -> &str {
+        match self {
+            Self::Create(path) | Self::Update(path) | Self::Delete(path) => path,
+        }
+    }
+}
+
+/// One op as a frame carries it.
+#[derive(Clone)]
+struct WireOp {
+    action: &'static str,
+    path: String,
+    cid: Option<Cid>,
+    prev: Option<Cid>,
+}
+
+/// The parts of a `#commit` frame with `prevData`, before signing and
+/// encoding, so a test can falsify one of them.
+#[derive(Clone)]
+struct Inductive {
+    did: String,
+    /// Root of the tree after the writes: what the commit signs.
+    data: Cid,
+    /// Root of the tree before them.
+    prev_data: Option<Cid>,
+    ops: Vec<WireOp>,
+    /// What the frame's CAR holds besides the commit: the new records
+    /// and, for every written path, the tree nodes needed to check it
+    /// and to undo it.
+    blocks: BlockMap,
+    /// Every node of the tree after the writes.
+    new_tree: BlockMap,
+    /// The records before the writes.
+    before: BTreeMap<String, Cid>,
+}
+
+/// What a correct host sends for `writes` applied to a repo holding
+/// the records at `before`.
+fn inductive(did: &str, before: &[String], writes: &[Write]) -> Inductive {
+    let before: BTreeMap<String, Cid> = before
+        .iter()
+        .map(|key| (key.clone(), cid_of(&record(key))))
+        .collect();
+    let mut after = before.clone();
+    let mut blocks = BlockMap::new();
+    let mut ops = Vec::new();
+    for write in writes {
+        let path = write.path().to_string();
+        let (action, cid, prev) = match write {
+            Write::Create(_) => {
+                let cid = blocks.add_value(&record(&path)).unwrap();
+                assert!(after.insert(path.clone(), cid.clone()).is_none());
+                ("create", Some(cid), None)
+            }
+            Write::Update(_) => {
+                let cid = blocks.add_value(&revised(&path)).unwrap();
+                let prev = after.insert(path.clone(), cid.clone()).unwrap();
+                ("update", Some(cid), Some(prev))
+            }
+            Write::Delete(_) => ("delete", None, Some(after.remove(&path).unwrap())),
+        };
+        ops.push(WireOp {
+            action,
+            path,
+            cid,
+            prev,
+        });
+    }
+    let (data, new_tree) = tree_of(&after);
+    let mut out = Inductive {
+        did: did.to_string(),
+        data,
+        prev_data: Some(tree_of(&before).0),
+        ops,
+        blocks,
+        new_tree,
+        before,
+    };
+    for write in writes {
+        out.cover(write.path());
+    }
+    out
+}
+
+impl Inductive {
+    /// Adds the tree nodes for `path`, as if it had been written.
+    fn cover(&mut self, path: &str) {
+        let proof = Mst::load(self.data.clone())
+            .covering_proof(path, &self.new_tree)
+            .unwrap();
+        self.blocks.add_map(&proof);
+    }
+
+    /// The same commit as a host that predates `prevData` sends it.
+    fn legacy(mut self) -> Self {
+        self.prev_data = None;
+        for op in &mut self.ops {
+            op.prev = None;
+        }
+        self
+    }
+
+    fn frame(&self, signer: &dyn Signer, seq: u64) -> Vec<u8> {
+        let unsigned =
+            UnsignedCommit::new(self.did.clone(), self.data.clone(), REV.to_string(), None);
+        let signed = sign_commit(&unsigned, signer).unwrap();
+        let commit_cid = signed.cid().unwrap();
+        let mut car_blocks = self.blocks.clone();
+        car_blocks.set(commit_cid.clone(), signed.to_cbor().unwrap());
+        let car = blocks_to_car(Some(&commit_cid), &car_blocks).unwrap();
+        let ops = self
+            .ops
+            .iter()
+            .map(|wire| {
+                let mut op = BTreeMap::new();
+                op.insert("action".to_string(), LexValue::String(wire.action.into()));
+                op.insert("path".to_string(), LexValue::String(wire.path.clone()));
+                op.insert(
+                    "cid".to_string(),
+                    wire.cid.clone().map_or(LexValue::Null, LexValue::Cid),
+                );
+                if let Some(prev) = &wire.prev {
+                    op.insert("prev".to_string(), LexValue::Cid(prev.clone()));
+                }
+                LexValue::Map(op)
+            })
+            .collect();
+        let mut body = BTreeMap::new();
+        body.insert("seq".to_string(), LexValue::Integer(seq as i64));
+        body.insert("repo".to_string(), LexValue::String(self.did.clone()));
+        body.insert("commit".to_string(), LexValue::Cid(commit_cid));
+        body.insert("rev".to_string(), LexValue::String(REV.into()));
+        body.insert("since".to_string(), LexValue::Null);
+        body.insert("time".to_string(), LexValue::String(TIME.into()));
+        body.insert("blocks".to_string(), LexValue::Bytes(car));
+        body.insert("ops".to_string(), LexValue::Array(ops));
+        if let Some(prev_data) = &self.prev_data {
+            body.insert("prevData".to_string(), LexValue::Cid(prev_data.clone()));
+        }
+        frame("#commit", body)
+    }
+
+    /// The frame through the real decoder, as the verifier gets it.
+    fn decoded(&self, signer: &dyn Signer) -> (Event, Proof) {
+        let (decoded, proof) =
+            decode_frame_with_proof(&self.frame(signer, 1), RELAY, true).unwrap();
+        let DecodedFrame::Event { event, .. } = decoded else {
+            panic!("a commit frame decodes to an event");
+        };
+        (
+            event,
+            proof.expect("the decoder attached the frame's blocks"),
+        )
+    }
+}
+
+/// Sixty posts and three likes.
+fn sixty_three() -> Vec<String> {
+    let mut keys: Vec<String> = (0..60).map(post_key).collect();
+    keys.extend((0..3).map(like_key));
+    keys
+}
+
+fn new_post(n: usize) -> String {
+    format!("app.bsky.feed.post/3knew{n:07}")
+}
+
+fn new_like(n: usize) -> String {
+    format!("app.bsky.feed.like/3knew{n:07}")
+}
+
+/// A create, an update and a delete of posts, and a create of a like.
+fn mixed_writes() -> Vec<Write> {
+    vec![
+        Write::Create(new_post(1)),
+        Write::Update(post_key(20)),
+        Write::Delete(post_key(41)),
+        Write::Create(new_like(1)),
+    ]
+}
+
+/// The event as the router hands it on with `record_types` set to
+/// posts only.
+fn posts_only(event: Event) -> Event {
+    let filter = ["app.bsky.feed.post".to_string()].into_iter().collect();
+    match router::filter_event(event, &filter) {
+        router::FilterOutcome::Pass(filtered) => filtered,
+        _ => panic!("a post survives the filter"),
+    }
+}
+
+/// A commit that carries `prevData` is verified by inversion: the
+/// decoder keeps `prevData`, every op with its `prev`, and the frame's
+/// CAR, and the commit verifies with one lookup of the key. It still
+/// verifies when the record filter has removed some of its ops from the
+/// event, because the inversion runs on the frame's ops.
+#[tokio::test]
+async fn a_commit_with_prev_data_verifies_by_inversion() {
+    let key = P256Keypair::generate();
+    let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+    let commit = inductive(DID, &sixty_three(), &mixed_writes());
+    let (event, proof) = commit.decoded(&key);
+
+    let frame = proof
+        .inversion
+        .as_ref()
+        .expect("a frame with prevData is kept for the inversion")
+        .as_ref()
+        .expect("its ops can be inverted");
+    assert_eq!(frame.prev_data, commit.prev_data);
+    assert_eq!(frame.repo, DID);
+    assert_eq!(frame.rev, REV);
+    assert_eq!(Some(&frame.commit), proof.commit.as_ref());
+    let kept: Vec<(&str, &str, Option<Cid>, Option<Cid>)> = frame
+        .ops
+        .iter()
+        .map(|op| {
+            (
+                op.action.as_str(),
+                op.path.as_str(),
+                op.cid.clone(),
+                op.prev.clone(),
+            )
+        })
+        .collect();
+    let sent: Vec<(&str, &str, Option<Cid>, Option<Cid>)> = commit
+        .ops
+        .iter()
+        .map(|op| (op.action, op.path.as_str(), op.cid.clone(), op.prev.clone()))
+        .collect();
+    assert_eq!(kept, sent);
+
+    assert_eq!(check(&resolver, &event, &proof).await, VERIFIED);
+    assert_eq!(resolver.log(), vec![format!("resolve {DID}")]);
+
+    // Three of the four ops are published; all four are inverted.
+    let filtered = posts_only(event);
+    let Event::Commit(published) = &filtered else {
+        unreachable!()
+    };
+    assert_eq!(published.ops.len(), 3);
+    assert_eq!(check(&resolver, &filtered, &proof).await, VERIFIED);
+
+    // Each kind of write on its own, and the first record of a repo.
+    for writes in [
+        vec![Write::Create(new_post(2))],
+        vec![Write::Update(post_key(7))],
+        vec![Write::Delete(post_key(59))],
+    ] {
+        let (event, proof) = inductive(DID, &sixty_three(), &writes).decoded(&key);
+        assert_eq!(check(&resolver, &event, &proof).await, VERIFIED);
+    }
+    let (event, proof) = inductive(DID, &[], &[Write::Create(new_post(3))]).decoded(&key);
+    assert_eq!(check(&resolver, &event, &proof).await, VERIFIED);
+
+    // Without verification nothing is kept, with or without prevData.
+    let (_, none) = decode_frame_with_proof(&commit.frame(&key, 1), RELAY, false).unwrap();
+    assert!(none.is_none());
+}
+
+/// A frame whose ops are not the change from `prevData` to the signed
+/// tree, each under a genuine signature and each with every op it lists
+/// agreeing with the signed tree. Only the inversion tells: the same
+/// frame without `prevData` verifies.
+fn frames_whose_ops_are_not_the_change() -> Vec<(&'static str, Inductive)> {
+    let base = || inductive(DID, &sixty_three(), &mixed_writes());
+
+    // The like was created, and the frame does not say so.
+    let mut missing_op = base();
+    missing_op.ops.retain(|op| op.path != new_like(1));
+
+    // A create of a post that was there before and did not change.
+    let mut surplus_op = base();
+    let unchanged = post_key(3);
+    surplus_op.blocks.add_value(&record(&unchanged)).unwrap();
+    surplus_op.cover(&unchanged);
+    surplus_op.ops.push(WireOp {
+        action: "create",
+        path: unchanged.clone(),
+        cid: Some(surplus_op.before[&unchanged].clone()),
+        prev: None,
+    });
+
+    // The update names another record as the one it replaced.
+    let mut wrong_prev = base();
+    let update = wrong_prev
+        .ops
+        .iter_mut()
+        .find(|op| op.action == "update")
+        .unwrap();
+    update.prev = Some(cid_of(&record(&post_key(21))));
+
+    // The delete names another record as the one it removed.
+    let mut wrong_deleted = base();
+    let delete = wrong_deleted
+        .ops
+        .iter_mut()
+        .find(|op| op.action == "delete")
+        .unwrap();
+    delete.prev = Some(cid_of(&record(&post_key(42))));
+
+    // `prevData` is the root of some other tree.
+    let mut wrong_prev_data = base();
+    wrong_prev_data.prev_data = Some(wrong_prev_data.data.clone());
+
+    vec![
+        ("missing op", missing_op),
+        ("surplus op", surplus_op),
+        ("wrong prev on an update", wrong_prev),
+        ("wrong prev on a delete", wrong_deleted),
+        ("wrong prevData", wrong_prev_data),
+    ]
+}
+
+#[tokio::test]
+async fn ops_that_are_not_the_change_from_prev_data_fail() {
+    let key = P256Keypair::generate();
+    for (name, commit) in frames_whose_ops_are_not_the_change() {
+        let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+        let (event, proof) = commit.decoded(&key);
+        // As published, with the record filter on.
+        let event = posts_only(event);
+        let outcome = check(&resolver, &event, &proof).await;
+        let why = not_the_change(&outcome);
+        assert!(why.contains("prevData"), "{name}: {why}");
+        assert_eq!(
+            resolver.log(),
+            vec![format!("resolve {DID}")],
+            "{name}: not a signature failure, so the key is not refreshed"
+        );
+
+        // Without `prevData` there is nothing to compare with.
+        let (event, proof) = commit.clone().legacy().decoded(&key);
+        assert!(proof.inversion.is_none(), "{name}");
+        assert_eq!(
+            check(&resolver, &posts_only(event), &proof).await,
+            VERIFIED,
+            "{name}: the listed ops do agree with the signed tree"
+        );
+    }
+}
+
+/// Ops the inversion cannot take at all: an update with no `prev`, two
+/// ops on one path, an unknown action, and a CAR whose root is not the
+/// commit. The unknown action is on a record the filter removes, and
+/// fails the event before any key is resolved.
+#[tokio::test]
+async fn malformed_ops_fail_a_commit_with_prev_data() {
+    let key = P256Keypair::generate();
+    let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+    let base = || inductive(DID, &sixty_three(), &mixed_writes());
+
+    let mut no_prev = base();
+    no_prev
+        .ops
+        .iter_mut()
+        .find(|op| op.action == "update")
+        .unwrap()
+        .prev = None;
+    let (event, proof) = no_prev.decoded(&key);
+    let outcome = check(&resolver, &event, &proof).await;
+    assert!(not_the_change(&outcome).contains("no prev"), "{outcome:?}");
+
+    let mut twice = base();
+    let again = twice.ops[0].clone();
+    twice.ops.push(again);
+    let (event, proof) = twice.decoded(&key);
+    let outcome = check(&resolver, &event, &proof).await;
+    assert!(
+        not_the_change(&outcome).contains("more than one op"),
+        "{outcome:?}"
+    );
+
+    let (event, mut proof) = base().decoded(&key);
+    let frame = proof.inversion.as_mut().unwrap().as_mut().unwrap();
+    frame.blocks = blocks_to_car(None, &proof.blocks).unwrap();
+    let outcome = check(&resolver, &event, &proof).await;
+    assert!(failed(&outcome).contains("first root"), "{outcome:?}");
+
+    let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+    let mut odd = base();
+    let like = odd
+        .ops
+        .iter_mut()
+        .find(|op| op.path == new_like(1))
+        .unwrap();
+    like.action = "replace";
+    let (event, proof) = odd.decoded(&key);
+    assert!(matches!(proof.inversion, Some(Err(_))));
+    let event = posts_only(event);
+    let outcome = check(&resolver, &event, &proof).await;
+    assert!(
+        not_the_change(&outcome).contains("unknown action"),
+        "{outcome:?}"
+    );
+    assert!(resolver.log().is_empty());
+}
+
+/// A frame that lacks a block the inversion needs is not a failure: it
+/// passes on its signature, flagged, like an op that cannot be looked
+/// up. Any one tree node may be left out; the event is then verified or
+/// flagged, never failed. Undoing a create can need nodes that looking
+/// the record up does not (the subtrees on either side of it, which
+/// merge when it is removed): for such a create, leaving one of those
+/// out flags the event although its op can still be looked up.
+#[tokio::test]
+async fn a_frame_too_small_to_invert_passes_on_the_signature_and_is_flagged() {
+    let key = P256Keypair::generate();
+    let other = P256Keypair::generate();
+    let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+    let incomplete = Outcome::Verified { incomplete: true };
+
+    let mut only_the_inversion = 0;
+    for n in 0..40 {
+        // A new post right after an existing one, so the candidates
+        // are spread over the tree.
+        let path = format!("{}a", post_key(n));
+        let full = inductive(DID, &sixty_three(), &[Write::Create(path.clone())]);
+        let (event, proof) = full.decoded(&key);
+        assert_eq!(check(&resolver, &event, &proof).await, VERIFIED);
+
+        let record = full.ops[0].cid.clone().unwrap();
+        let mut flagged = 0;
+        for cid in full.blocks.cids() {
+            if cid == record {
+                continue;
+            }
+            let mut cut = full.clone();
+            cut.blocks.delete(&cid);
+            let (event, proof) = cut.decoded(&key);
+            let outcome = check(&resolver, &event, &proof).await;
+            if outcome == VERIFIED {
+                continue;
+            }
+            assert_eq!(outcome, incomplete, "create {n} without {cid}");
+            flagged += 1;
+            if lookup_key(&proof.blocks, &cut.data, &path) != KeyLookup::Incomplete {
+                only_the_inversion += 1;
+            }
+        }
+        assert!(flagged >= 1, "create {n}: the tree's root is always needed");
+        if only_the_inversion > 0 {
+            break;
+        }
+    }
+    assert!(
+        only_the_inversion >= 1,
+        "none of 40 creates needed a block for the inversion alone"
+    );
+    assert_eq!(resolver.calls("refresh"), 0);
+
+    // A missing block does not excuse a bad signature.
+    let full = inductive(DID, &sixty_three(), &mixed_writes());
+    let mut cut = full.clone();
+    cut.blocks.delete(&full.data);
+    let (event, proof) = cut.decoded(&other);
+    assert!(failed(&check(&resolver, &event, &proof).await).contains("signature"));
+}
+
+/// Key rotation with `prevData`: a commit signed with a key the cached
+/// document does not have yet verifies after exactly one refresh, and
+/// one signed with a key the account never had fails after exactly one.
+#[tokio::test]
+async fn a_commit_with_prev_data_is_retried_once_against_a_refreshed_key() {
+    let old = P256Keypair::generate();
+    let new = P256Keypair::generate();
+    let commit = inductive(DID, &sixty_three(), &mixed_writes());
+    let rotated = || {
+        MockResolver::new(&[(
+            DID,
+            Answer::Rotated {
+                cached: old.did(),
+                fresh: new.did(),
+            },
+        )])
+    };
+
+    let resolver = rotated();
+    let (event, proof) = commit.decoded(&new);
+    assert!(proof.inversion.is_some());
+    assert_eq!(check(&resolver, &event, &proof).await, VERIFIED);
+    assert_eq!(
+        resolver.log(),
+        vec![format!("resolve {DID}"), format!("refresh {DID}")]
+    );
+
+    let resolver = rotated();
+    let (event, proof) = commit.decoded(&P256Keypair::generate());
+    assert!(failed(&check(&resolver, &event, &proof).await).contains("signature"));
+    assert_eq!(
+        resolver.log(),
+        vec![format!("resolve {DID}"), format!("refresh {DID}")]
+    );
+
+    // A refresh that returns the same key is not tried again.
+    let resolver = MockResolver::new(&[(DID, Answer::Key(old.did()))]);
+    let (event, proof) = commit.decoded(&new);
+    assert!(failed(&check(&resolver, &event, &proof).await).contains("signature"));
+    assert_eq!(resolver.calls("refresh"), 1);
+
+    // After the refresh the inversion still has to hold.
+    let resolver = rotated();
+    let (_, missing_op) = frames_whose_ops_are_not_the_change().remove(0);
+    let (event, proof) = missing_op.decoded(&new);
+    let outcome = check(&resolver, &event, &proof).await;
+    assert!(not_the_change(&outcome).contains("prevData"), "{outcome:?}");
+    assert_eq!(resolver.calls("refresh"), 1);
+}
+
+/// The outcome table for the inversion, through the stage: a commit
+/// whose ops are not the change is published and counted in `warn`, and
+/// skipped and counted in `drop`; one too small to invert is published
+/// and counted as incomplete in both; one without `prevData` is checked
+/// as before.
+#[tokio::test]
+async fn inversion_outcomes_follow_the_mode_and_are_counted() {
+    let key = P256Keypair::generate();
+    let good = inductive(DID, &sixty_three(), &mixed_writes());
+    let wrong = frames_whose_ops_are_not_the_change();
+    let mut small = good.clone();
+    small.blocks.delete(&good.data);
+
+    for mode in [VerifyMode::Warn, VerifyMode::Drop] {
+        let on_failure: fn(u64) -> Out = if mode == VerifyMode::Drop {
+            Out::Skip
+        } else {
+            Out::Publish
+        };
+        let resolver = MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+        let mut s = stage(resolver, mode, false, 8, 64);
+        let mut expected = Vec::new();
+        let mut seq = 0;
+        let mut send = |commit: &Inductive, out: fn(u64) -> Out| {
+            seq += 1;
+            expected.push(out(seq));
+            let (event, proof) = commit.decoded(&key);
+            (event, seq, proof)
+        };
+        let mut items = vec![send(&good, Out::Publish)];
+        for (_, commit) in &wrong {
+            items.push(send(commit, on_failure));
+        }
+        items.push(send(&small, Out::Publish));
+        items.push(send(&good.clone().legacy(), Out::Publish));
+        for (event, seq, proof) in items {
+            s.verify(event, seq, proof).await;
+        }
+        assert_eq!(s.take(expected.len()).await, expected, "{mode:?}");
+        let (_, counters) = s.finish().await;
+        assert_eq!(load(&counters.verified), 3, "{mode:?}");
+        assert_eq!(
+            load(&counters.inversion_failures),
+            wrong.len() as u64,
+            "{mode:?}"
+        );
+        assert_eq!(load(&counters.signature_failures), 0, "{mode:?}");
+        assert_eq!(load(&counters.op_proof_incomplete), 1, "{mode:?}");
+        assert_eq!(load(&counters.resolution_failures), 0, "{mode:?}");
+    }
+}
+
+/// Relay to stream with `prevData`: of a genuine commit, a commit that
+/// leaves out one of its ops, a commit without `prevData` and a genuine
+/// commit again, `drop` publishes all but the second and `warn`
+/// publishes all four. Both count one inversion failure and no
+/// signature failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_hides_an_op_does_not_reach_the_stream_in_drop_mode() {
+    let key = P256Keypair::generate();
+    let resolver = || MockResolver::new(&[(DID, Answer::Key(key.did()))]);
+    let good = inductive(DID, &sixty_three(), &mixed_writes());
+    let (_, hidden) = frames_whose_ops_are_not_the_change().remove(0);
+    let frames = vec![
+        good.frame(&key, 1),
+        hidden.frame(&key, 2),
+        good.clone().legacy().frame(&key, 3),
+        good.frame(&key, 4),
+    ];
+    let seqs = |entries: &[(String, Value, Option<String>)]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|(kind, _, seq)| format!("{kind}:{}", seq.clone().unwrap()))
+            .collect()
+    };
+
+    let (warn, counters) = run_verified(frames.clone(), 4, VerifyMode::Warn, resolver()).await;
+    assert_eq!(
+        seqs(&warn),
+        vec!["commit:1", "commit:2", "commit:3", "commit:4"]
+    );
+    assert_eq!(load(&counters.verified), 3);
+    assert_eq!(load(&counters.inversion_failures), 1);
+    assert_eq!(load(&counters.signature_failures), 0);
+
+    let (dropped, counters) = run_verified(frames, 4, VerifyMode::Drop, resolver()).await;
+    assert_eq!(seqs(&dropped), vec!["commit:1", "commit:3", "commit:4"]);
+    assert_eq!(load(&counters.verified), 3);
+    assert_eq!(load(&counters.inversion_failures), 1);
+    assert_eq!(load(&counters.signature_failures), 0);
+    assert_eq!(load(&counters.op_proof_incomplete), 0);
+    // The like is filtered out of what is published; the commit was
+    // verified with it.
+    let ops = dropped[0].1["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|op| op["path"] != new_like(1).as_str()));
+}
+
+/// The inversion decodes tree nodes with proto-blue's CBOR decoder,
+/// which is recursive. It refuses a block nested deeper than it will
+/// recurse instead of overflowing the stack. (This test runs on a test
+/// thread, with a 2 MiB stack.)
+#[test]
+fn the_cbor_decoder_refuses_a_block_nested_too_deep_to_recurse_into() {
+    for depth in [1_000, 100_000] {
+        // `depth` arrays of one item each, around a zero.
+        let mut block = vec![0x81u8; depth];
+        block.push(0x00);
+        assert!(proto_blue_lex_cbor::decode(&block).is_err(), "{depth}");
+    }
 }

@@ -209,16 +209,24 @@ mode = "drop"        # or "warn"
 ```
 
 Each commit's signature is checked against the account's signing key,
-and its operations against the repo tree the commit signs.
+and its operations against the repo tree the commit signs. Since 0.4.0
+a commit that carries `prevData` must also list exactly the change it
+made: no operation left out, none added, each with the right `prev`.
 
 - **`warn` publishes everything**, including events that fail. It only
   logs (`verification_failed`) and counts them. Use it to see what
   `drop` would remove.
 - **`drop`** leaves failing events out of the stream and adds
   `"verified"` to `_cap`.
-- Neither mode checks that a commit lists *all* of its changes; see
+- Neither mode checks that a repo's commits follow one another without
+  a gap, and a commit without `prevData` is not checked to list *all*
+  of its changes; see
   [design/hardening.md](design/hardening.md#signature-verification)
   for exactly what is and is not covered.
+- Upgrading from 0.3 in `drop` mode: the `prevData` check is new, so a
+  commit that was published before can now be left out. Run `warn`
+  first if you want to see how many (`inversion_failures_in_window`,
+  and the `verification_failed` lines for the reasons).
 - With `repos.mode = "all"` this looks up the DID of every active
   account on the network. It works, but it is a steady load on the PLC
   directory and a dependency on it: while the directory is down, the
@@ -602,6 +610,7 @@ JSON object per feature:
 | `repos` → `gate_buffer_overflows_in_window` | 0 | Repeated: a repo is busier than `max_buffer_events_per_repo` allows during its backfill |
 | `backfill` → `backfill_missing_records_in_window`, `backfill_bad_records_in_window` | 0 or small | Large: a PDS is serving damaged repos |
 | `verify` → `signature_failures_in_window` | 0 | Anything sustained: read the `verification_failed` lines |
+| `verify` → `inversion_failures_in_window` | 0 | Anything sustained: a relay or host is sending commits whose operations are not the change they made; read the `verification_failed` lines |
 | `verify` → `resolution_failures_in_window` | 0 | Sustained: the PLC directory is unreachable or slow |
 | `outbox` → `outbox_unacked` | Near 0 | Growing: the client is down or not acknowledging. At `max_unacked_entries` entries are dropped |
 | `outbox` → `outbox_durable_lag` | Small | Growing: the state directory's disk is slow or failing |

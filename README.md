@@ -14,7 +14,7 @@ A Rust-based ATProto firehose consumer with CBOR/CAR decoding, per-relay failove
 - **Self-describing deletes.** Every operation carries `collection` and `rkey` next to `path`.
 - **Cursors that survive restarts.** Per-relay cursors mean "last event written", so a crash never leaves a gap. Delivery is at-least-once.
 - **Relay failover** across a primary and ordered fallbacks.
-- **Signature verification** (optional): commit signatures and their operations are checked, and failing events can be left out of the stream.
+- **Signature verification** (optional): commit signatures and their operations are checked, including that a commit lists exactly the change it made when it carries `prevData`, and failing events can be left out of the stream.
 - **Hardened against hostile input**: frame and repo size limits, nesting and tree-depth guards, panic isolation, restricted fetch targets.
 - **Structured logs and metrics**, a distroless non-root image under 50 MiB.
 

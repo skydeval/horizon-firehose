@@ -2716,6 +2716,7 @@ async fn periodic_metrics_reports_each_feature_from_its_live_source() {
     backfill.signature_failures.fetch_add(2, Ordering::Relaxed);
     verify.signature_failures.fetch_add(3, Ordering::Relaxed);
     verify.op_proof_incomplete.fetch_add(4, Ordering::Relaxed);
+    verify.inversion_failures.fetch_add(7, Ordering::Relaxed);
     verify.resolution_failures.fetch_add(1, Ordering::Relaxed);
     verify.unverifiable_dropped.fetch_add(6, Ordering::Relaxed);
     cached.store(42, Ordering::Relaxed);
@@ -2824,6 +2825,11 @@ async fn periodic_metrics_reports_each_feature_from_its_live_source() {
         total("verify", &["signature_failures_in_window"]),
         5,
         "three events and two snapshots published unverified"
+    );
+    assert_eq!(
+        total("verify", &["inversion_failures_in_window"]),
+        7,
+        "counted apart from the signature failures"
     );
     assert_eq!(total("verify", &["op_proof_incomplete_in_window"]), 4);
     assert_eq!(total("verify", &["resolution_failures_in_window"]), 1);

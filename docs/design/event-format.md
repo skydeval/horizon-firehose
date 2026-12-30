@@ -284,9 +284,15 @@ off.
 
 `"verified"` means every `commit` and `sync` on the stream passed the
 checks described in [hardening.md](hardening.md#signature-verification),
-and those that did not were left out. It is not stamped in `warn` mode,
-where failing events are published too. `v` is still 1 in 0.3.0: it
-versions the stamp's own layout, which did not change.
+and those that did not were left out. For a commit that is: it is
+signed by the account's key, each operation on the stream is in the
+tree the commit signs, and, when the relay's frame carried `prevData`
+(since 0.4.0), the frame's operations are exactly the change from that
+tree to the signed one. It does not mean the commit follows the last
+one on the stream for that repo: a consumer checks that itself, with
+`since` and `rev`. It is not stamped in `warn` mode, where failing
+events are published too. `v` is still 1: it versions the stamp's own
+layout, which has not changed.
 
 ### `resume`
 
@@ -433,8 +439,9 @@ that much.
 
 | Key | Meaning |
 | --- | --- |
-| `signature_failures_in_window` | Commits, syncs and snapshots that failed verification (published anyway in `warn`, left out in `drop`) |
-| `op_proof_incomplete_in_window` | Commits that verified by signature but carried too little of the tree to check every operation |
+| `signature_failures_in_window` | Commits, syncs and snapshots that failed verification on the signature, the commit, or (for a commit without `prevData`) an operation against the signed tree (published anyway in `warn`, left out in `drop`) |
+| `inversion_failures_in_window` | Since 0.4.0. Commits with `prevData` whose signature verified and whose operations are not exactly the change from `prevData` to the signed tree, or are malformed (published anyway in `warn`, left out in `drop`). Not included in `signature_failures_in_window` |
+| `op_proof_incomplete_in_window` | Commits that verified by signature but carried too little of the tree to check every operation, or to undo every operation back to `prevData` |
 | `resolution_failures_in_window` | Events whose signing key could not be obtained |
 | `unverifiable_dropped_in_window` | Of those, events left out of the stream in `drop` mode with nothing to recover them (see [hardening.md](hardening.md#signature-verification)) |
 

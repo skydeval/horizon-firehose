@@ -206,7 +206,9 @@ allow_insecure_bind = false
 [verify]
 # "off"  — no verification.
 # "warn" — check each commit's signature and its ops against the signed
-#          tree; log and count failures, publish everything anyway.
+#          tree, and for a commit that carries prevData that its ops
+#          are exactly the change it made; log and count failures,
+#          publish everything anyway.
 # "drop" — the same checks; events that fail are not published.
 # With repos.mode = "all" this resolves the DID of every active account
 # on the network.

@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+Verification is stricter for commits that carry `prevData`. No config
+change is needed, the stream format is unchanged, and a 0.3 state store
+opens as it is. With `verify.mode = "off"` nothing changes.
+
+### Changed
+
+- With `verify.mode = "warn"` or `"drop"`, a `#commit` that carries
+  `prevData` must list exactly the change it made. Every operation of
+  the frame is undone on the tree the commit signs, and the result
+  must be the tree `prevData` names. A commit fails if it leaves an
+  operation out, lists one that did not happen, or gives a wrong
+  `prev` or a wrong `prevData`. It also fails if it has two operations
+  on one path, an update or delete without `prev`, a create with a
+  `prev`, an operation whose action is not create, update or delete,
+  or a CAR whose first root is not the commit. The check runs on all
+  of the frame's operations, including those `filter.record_types`
+  keeps out of the stream. It is proto-blue's `verify_commit_event`.
+- **In `drop` mode, commits that 0.3 published can now be left out of
+  the stream.** In `warn` mode they are published and counted. To see
+  what `drop` would remove before turning it on, run `warn` and watch
+  `inversion_failures_in_window`.
+- A failure of the new check does not refresh the account's signing
+  key; only a signature that does not verify does that, as before.
+- A commit whose frame lacks a tree block needed to undo an operation
+  passes on its signature and is counted in
+  `op_proof_incomplete_in_window`, as a commit whose frame lacks a
+  block needed to look an operation up already was.
+- Commits without `prevData` and `#sync` events are checked as in 0.3.
+- With verification on, the decoder keeps each `prevData` commit's CAR
+  bytes next to the decoded blocks until the commit has been verified:
+  up to one more frame's worth of memory for each of the
+  `verify.resolve_concurrency` events being verified at once.
+- proto-blue is pinned to
+  `e024aec79a23fd420599d0d20ad3d72ee70a99d1`.
+
+Still not checked: that `prevData` is the tree of the commit this
+process saw before. Each commit is checked on its own, so a whole
+commit withheld or replayed by a relay is not detected. A consumer that
+needs that follows each repo's `since` and `rev`.
+
+### Added
+
+- `inversion_failures_in_window` in the `verify` group of
+  `periodic_metrics`: commits that failed the new check. They are not
+  counted in `signature_failures_in_window`, which keeps its meaning.
+  The `verification_failed` log line gives the reason for each.
+
+### Security
+
+- RUSTSEC-2026-0387 (crypto-bigint, timing variability on secret
+  integers) no longer applies: the proto-blue update moves k256 and
+  p256 to 0.14 and with them crypto-bigint from 0.5.5 to 0.7.11. CI's
+  `cargo audit` no longer ignores the advisory.
+- serde_json is updated from 1.0.149 to 1.0.157 for RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659. serde moves to 1.0.230 and
+  pin-project-lite to 0.2.19.
+
 ## [0.3.2] - 2026-11-28
 
 Three fixes from running 0.3.1 against live relays and PDSes. No config

@@ -10,10 +10,11 @@
 //! With verification on, the decoder sends every commit, and every
 //! forwarded `#sync`, as [`PublishOp::Verify`]: the event plus a
 //! [`Proof`], the blocks the frame carried. The router has already
-//! dropped untracked DIDs and filtered the ops, so only what would be
-//! published is checked. Everything else (`identity`, `account`,
-//! `handle`, `tombstone`, skips, resume markers) carries no signature
-//! and passes through.
+//! dropped untracked DIDs and filtered the event's ops. A commit whose
+//! frame carried `prevData` also brings the frame as it arrived, with
+//! every op ([`Proof::inversion`]). Everything else (`identity`,
+//! `account`, `handle`, `tombstone`, skips, resume markers) carries no
+//! signature and passes through.
 //!
 //! # What is checked
 //!
@@ -42,10 +43,43 @@
 //! the op's `cid`, and the CAR reader checked that block against its
 //! CID, so a verified op binds the published record to the signature.
 //!
+//! **A commit with `prevData`.** Steps 1 and 2 as above, on the ops
+//! that would be published. Step 3 is proto-blue's
+//! `verify_commit_event` on the whole frame, with every op it carried,
+//! filtered or not. That checks the same signature, and then:
+//!
+//! - the first root of the frame's CAR is its commit;
+//! - each op is well formed and no two name the same path;
+//! - every op agrees with the signed tree;
+//! - undoing every op on the signed tree gives the tree whose root is
+//!   `prevData`. So the ops are exactly the change from `prevData` to
+//!   the signed tree: none is missing, none is surplus, and each
+//!   `prev` is what the path held before.
+//!
+//! How its answers are taken:
+//!
+//! | answer | outcome |
+//! | --- | --- |
+//! | verified | verified |
+//! | the signature does not verify | the refresh and the one retry of step 3, then failed |
+//! | the frame lacks a block the check needs | verified on the signature and step 2, counted as `op_proof_incomplete` |
+//! | an op the tree contradicts, a malformed op, a tree other than `prevData`, a malformed tree | failed, counted as an inversion failure |
+//! | anything else (a wrong CAR root, a commit for another repo or rev) | failed |
+//!
+//! An op with an action other than create, update or delete cannot be
+//! inverted; a frame with one fails before any key is resolved, as an
+//! inversion failure.
+//!
+//! **A commit without `prevData`** (from a host that predates it) gets
+//! steps 1 to 3 and nothing more. For it, it is not checked that `ops`
+//! is the complete difference to the previous commit.
+//!
 //! **A sync.** Step 1 and step 3 on the commit its `blocks` carries.
 //!
-//! Not checked: that `ops` is the complete difference to the previous
-//! commit.
+//! Not checked, for any event: that `prevData` is the tree this
+//! process last saw for the repo. Each event is checked on its own;
+//! nothing is remembered between events. A consumer that keeps the
+//! last `rev` it saw per repo can detect a gap with `since`.
 //!
 //! # Outcomes
 //!
@@ -53,6 +87,7 @@
 //! | --- | --- | --- |
 //! | verified | published | published |
 //! | failed | published, counted | `Skip`, counted |
+//! | failed the inversion | published, counted apart | `Skip`, counted apart |
 //! | unresolvable | published, counted | all mode: `Skip`, counted. Tracked mode: `Unverifiable`, on which the gate resets the repo |
 //!
 //! *Unresolvable* means there is no key to check against: the DID does
@@ -74,12 +109,16 @@
 //!
 //! # Hostile input
 //!
-//! Blocks come from a relay and are untrusted. Every block is depth
-//! scanned before a recursive decoder sees it; the tree walk is
-//! iterative and gives up after [`MST_MAX_DEPTH`] nodes (proto-blue's
-//! `verify_claims` recurses once per level with no bound); and each
-//! check runs under `catch_unwind`, a panic being a failed
-//! verification.
+//! Blocks come from a relay and are untrusted. In steps 1 and 2 every
+//! block is depth scanned before a recursive decoder sees it, and the
+//! tree walk is iterative and gives up after [`MST_MAX_DEPTH`] nodes
+//! (proto-blue's `verify_claims` recurses once per level with no
+//! bound). The inversion check runs after them, in proto-blue. Its
+//! recursion is bounded too: the CBOR decoder refuses nesting beyond a
+//! fixed depth, a run of keyless nodes on top of the tree is refused
+//! beyond 128, and below the first node with a key each level is one
+//! layer lower, of at most 128. Each check runs under `catch_unwind`,
+//! a panic being a failed verification.
 //!
 //! # Shutdown
 //!
@@ -98,7 +137,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use proto_blue_lex_data::Cid;
-use proto_blue_repo::{BlockMap, SignedCommit};
+use proto_blue_repo::{BlockMap, CommitEventError, RepoError, SignedCommit};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -118,13 +157,25 @@ use crate::publisher::PublishOp;
 pub struct Proof {
     pub commit: Option<Cid>,
     pub blocks: BlockMap,
+    /// Set for a `#commit` frame that carries `prevData`, and only
+    /// then. See [`Inversion`].
+    pub inversion: Option<Inversion>,
 }
+
+/// What the inversion check reads: the `#commit` frame as proto-blue's
+/// commit event, with every op the frame carried (the event's own ops
+/// are filtered on the way here) and the frame's CAR as it arrived
+/// (a second copy of the blocks, held until the event is verified).
+/// `Err` is the reason the frame cannot be inverted at all: it has an
+/// op whose action is none of create, update and delete.
+pub type Inversion = Result<Box<proto_blue_repo::CommitEvent>, String>;
 
 impl std::fmt::Debug for Proof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Proof")
             .field("commit", &self.commit)
             .field("blocks", &self.blocks.len())
+            .field("inversion", &self.inversion.is_some())
             .finish()
     }
 }
@@ -326,7 +377,91 @@ pub(crate) enum Outcome {
         incomplete: bool,
     },
     Failed(String),
+    /// The signature verified, and the frame's ops are not the change
+    /// from `prevData` to the signed tree. Handled as `Failed`, counted
+    /// on its own.
+    InversionFailed(String),
     Unresolvable(String),
+}
+
+/// What step 3 says about an event with one key.
+enum Keyed {
+    Passed {
+        /// A block needed to decide an op was not in the frame.
+        incomplete: bool,
+    },
+    /// The commit is not signed by this key. Another key may verify it.
+    BadSignature,
+    /// The event is wrong whatever the key.
+    Failed(String),
+    /// The ops are not the change from `prevData`, whatever the key.
+    InversionFailed(String),
+}
+
+impl Keyed {
+    /// The outcome, unless another key should be tried.
+    fn outcome(self) -> Option<Outcome> {
+        match self {
+            Keyed::Passed { incomplete } => Some(Outcome::Verified { incomplete }),
+            Keyed::Failed(why) => Some(Outcome::Failed(why)),
+            Keyed::InversionFailed(why) => Some(Outcome::InversionFailed(why)),
+            Keyed::BadSignature => None,
+        }
+    }
+}
+
+/// Step 3 with one key: the signature, and for a frame with `prevData`
+/// the inversion check, which includes it.
+fn check_with_key(
+    structure: &Structure,
+    inversion: Option<&proto_blue_repo::CommitEvent>,
+    key: &str,
+) -> Keyed {
+    let Some(frame) = inversion else {
+        let verifies = guarded("the signature check", || {
+            Ok(signature_verifies(&structure.commit, key))
+        });
+        return match verifies {
+            Ok(true) => Keyed::Passed {
+                incomplete: structure.incomplete,
+            },
+            _ => Keyed::BadSignature,
+        };
+    };
+    let checked = guarded("the inversion check", || {
+        Ok(proto_blue_repo::verify_commit_event(frame, key))
+    });
+    match checked {
+        Err(why) => Keyed::Failed(why),
+        Ok(Ok(_)) => Keyed::Passed { incomplete: false },
+        // The signature is checked before the tree is read, so these
+        // two are about the key: a signature that does not verify, and
+        // a key or a signature that cannot be parsed.
+        Ok(Err(
+            CommitEventError::InvalidSignature | CommitEventError::Repo(RepoError::Crypto(_)),
+        )) => Keyed::BadSignature,
+        // The signature verified, and the ops that would be published
+        // were checked against the signed tree in step 2; whether the
+        // ops are the whole change cannot be decided. (The commit block
+        // itself was found in step 1, so it is not the one missing.)
+        Ok(Err(CommitEventError::MissingBlock(cid))) if cid != frame.commit => {
+            Keyed::Passed { incomplete: true }
+        }
+        // The decoder attaches a frame only when it has `prevData`.
+        Ok(Err(CommitEventError::NotInvertible)) => Keyed::Passed {
+            incomplete: structure.incomplete,
+        },
+        // About the commit, not about the ops: the commit checks of
+        // step 1, which the frame has passed, and the CAR's root.
+        Ok(Err(
+            other @ (CommitEventError::CarRoot { .. }
+            | CommitEventError::DidMismatch { .. }
+            | CommitEventError::RevMismatch { .. }
+            | CommitEventError::MissingBlock(_)),
+        )) => Keyed::Failed(other.to_string()),
+        // The ops against the signed tree and against `prevData`.
+        Ok(Err(other)) => Keyed::InversionFailed(other.to_string()),
+    }
 }
 
 /// Verify one event against its proof. `timeout` bounds each lookup.
@@ -336,14 +471,16 @@ pub(crate) async fn verify_event<R: RepoResolver>(
     proof: &Proof,
     timeout: Duration,
 ) -> Outcome {
-    let (did, structure) = match event {
+    let (did, structure, inversion) = match event {
         Event::Commit(commit) => (
             commit.repo.as_str(),
             guarded("the commit check", || check_commit_structure(commit, proof)),
+            proof.inversion.as_ref(),
         ),
         Event::Sync(sync) => (
             sync.did.as_str(),
             guarded("the sync check", || check_sync_structure(sync, proof)),
+            None,
         ),
         // Nothing else carries a signature.
         _ => return Outcome::Verified { incomplete: false },
@@ -352,32 +489,30 @@ pub(crate) async fn verify_event<R: RepoResolver>(
         Ok(structure) => structure,
         Err(why) => return Outcome::Failed(why),
     };
+    let inversion = match inversion {
+        None => None,
+        Some(Ok(frame)) => Some(frame.as_ref()),
+        Some(Err(why)) => return Outcome::InversionFailed(why.clone()),
+    };
 
     let key = match resolve_key(resolver, did, timeout).await {
         Ok(key) => key,
         Err(why) => return Outcome::Unresolvable(why),
     };
-    let verified = Outcome::Verified {
-        incomplete: structure.incomplete,
-    };
-    let commit = &structure.commit;
-    let verifies = |key: &str| {
-        guarded("the signature check", || {
-            Ok(signature_verifies(commit, key))
-        })
-        .unwrap_or(false)
-    };
-    if verifies(&key) {
-        return verified;
+    if let Some(outcome) = check_with_key(&structure, inversion, &key).outcome() {
+        return outcome;
     }
     // The key may have been rotated since the document was cached.
     // Every item failing for this DID shares one fetch; then each tries
     // again against whatever key is newest.
+    let unsigned = || Outcome::Failed("the commit signature does not verify".into());
     let refreshed = tokio::time::timeout(timeout, resolver.resolve(did, true)).await;
     match refreshed {
         Ok(Ok(repo)) => match repo.signing_key {
-            Some(newest) if newest != key && verifies(&newest) => verified,
-            _ => Outcome::Failed("the commit signature does not verify".into()),
+            Some(newest) if newest != key => check_with_key(&structure, inversion, &newest)
+                .outcome()
+                .unwrap_or_else(unsigned),
+            _ => unsigned(),
         },
         _ => Outcome::Failed(
             "the commit signature does not verify, and the signing key could not be refreshed"
@@ -444,11 +579,16 @@ impl VerifierOptions {
 pub struct VerifyCounters {
     /// Commits and syncs that verified.
     pub verified: AtomicU64,
-    /// Events that failed verification (published in `warn`, skipped in
-    /// `drop`).
+    /// Events that failed verification on the signature or the commit
+    /// (published in `warn`, skipped in `drop`).
     pub signature_failures: AtomicU64,
+    /// Commits whose signature verified and whose ops are not the
+    /// change from `prevData` to the signed tree (published in `warn`,
+    /// skipped in `drop`). Not part of `signature_failures`.
+    pub inversion_failures: AtomicU64,
     /// Verified events with at least one op the frame's blocks could
-    /// not decide.
+    /// not decide: a published op against the signed tree, or, for a
+    /// commit with `prevData`, any op of the frame in the inversion.
     pub op_proof_incomplete: AtomicU64,
     /// Events with no key to verify against.
     pub resolution_failures: AtomicU64,
@@ -498,6 +638,7 @@ fn conclude(
         seq,
     };
     let dropping = opts.mode == VerifyMode::Drop;
+    let inverted = matches!(outcome, Outcome::InversionFailed(_));
     match outcome {
         Outcome::Verified { incomplete } => {
             counters.verified.fetch_add(1, Ordering::Relaxed);
@@ -506,13 +647,18 @@ fn conclude(
                 debug!(
                     did = event.did().unwrap_or_default(),
                     seq,
-                    "an op could not be checked against the signed tree: the frame lacks the block"
+                    "an op could not be checked against the signed tree or undone on it: the frame lacks the block"
                 );
             }
             PublishOp::Publish(event, seq)
         }
-        Outcome::Failed(reason) => {
-            counters.signature_failures.fetch_add(1, Ordering::Relaxed);
+        Outcome::Failed(reason) | Outcome::InversionFailed(reason) => {
+            let counter = if inverted {
+                &counters.inversion_failures
+            } else {
+                &counters.signature_failures
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
             warn!(
                 target: "horizon_firehose::metrics",
                 event_type = "verification_failed",

@@ -310,6 +310,7 @@ struct BackfillTotals {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct VerifyTotals {
     signature_failures: u64,
+    inversion_failures: u64,
     op_proof_incomplete: u64,
     resolution_failures: u64,
     unverifiable_dropped: u64,
@@ -380,6 +381,7 @@ impl FeatureSources {
             }),
             verify: self.verify.as_ref().map(|c| VerifyTotals {
                 signature_failures: load(&c.signature_failures),
+                inversion_failures: load(&c.inversion_failures),
                 op_proof_incomplete: load(&c.op_proof_incomplete),
                 resolution_failures: load(&c.resolution_failures),
                 unverifiable_dropped: load(&c.unverifiable_dropped),
@@ -423,6 +425,7 @@ struct BackfillFields {
 #[derive(Serialize)]
 struct VerifyFields {
     signature_failures_in_window: u64,
+    inversion_failures_in_window: u64,
     op_proof_incomplete_in_window: u64,
     resolution_failures_in_window: u64,
     unverifiable_dropped_in_window: u64,
@@ -519,6 +522,9 @@ impl FeatureFields {
                     .signature_failures
                     .saturating_sub(prev_verify.signature_failures)
                     .saturating_add(backfill_failures),
+                inversion_failures_in_window: v
+                    .inversion_failures
+                    .saturating_sub(prev_verify.inversion_failures),
                 op_proof_incomplete_in_window: v
                     .op_proof_incomplete
                     .saturating_sub(prev_verify.op_proof_incomplete),
@@ -881,6 +887,7 @@ mod tests {
             }),
             verify: Some(VerifyTotals {
                 signature_failures: 100,
+                inversion_failures: 30,
                 op_proof_incomplete: 50,
                 resolution_failures: 20,
                 unverifiable_dropped: 9,
@@ -914,6 +921,7 @@ mod tests {
             }),
             verify: Some(VerifyTotals {
                 signature_failures: 110,
+                inversion_failures: 37,
                 op_proof_incomplete: 51,
                 resolution_failures: 26,
                 unverifiable_dropped: 10,
@@ -954,7 +962,8 @@ mod tests {
         assert_eq!(
             fields.verify.as_deref(),
             Some(concat!(
-                r#"{"signature_failures_in_window":12,"op_proof_incomplete_in_window":1,"#,
+                r#"{"signature_failures_in_window":12,"inversion_failures_in_window":7,"#,
+                r#""op_proof_incomplete_in_window":1,"#,
                 r#""resolution_failures_in_window":6,"unverifiable_dropped_in_window":4}"#,
             ))
         );

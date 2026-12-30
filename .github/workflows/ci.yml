@@ -109,7 +109,7 @@ jobs:
   #
   # Runs cargo-audit directly (no token scopes needed, so fork PRs run
   # it too). Findings are in the job log; the job fails on any
-  # vulnerability not ignored below.
+  # vulnerability.
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
@@ -124,15 +124,7 @@ jobs:
 
       - name: Audit Cargo.lock
         working-directory: horizon-firehose
-        # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability
-        # in constant-time ops on secret integers). Reached only via
-        # proto-blue-crypto → k256/p256 0.13; horizon-firehose holds
-        # no secret keys and never signs. Since 0.3.0 it verifies
-        # signatures, which handles public keys and signatures only,
-        # no secret integers. Fixed only in crypto-bigint 0.7, which
-        # needs proto-blue to move to newer RustCrypto crates. Remove
-        # this when it does.
-        run: cargo audit --ignore RUSTSEC-2026-0387
+        run: cargo audit
 
   # ─── Docker image build + smoke test ───────────────────────────────
   # Build the multi-stage production image and confirm the
